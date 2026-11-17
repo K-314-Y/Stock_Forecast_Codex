@@ -37,3 +37,11 @@ PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s research/v9/tests -
 ## ニュース解析の実装
 
 [V3ニュース解析のソースコード・合成テスト](../v3_news/README.md) も保存しています。これはV9の予測モデルに未接続であり、ニュースによる予測精度向上の実績を示すものではありません。
+
+## V7週次予測とV9市場傾向補正候補のコード
+
+- [V7週次確率予測のソース](scripts/v7_weekly_probability_shadow.py): 完結した過去の週だけを学習に含め、UP・FLAT・DOWNの確率を計算。モデル群にはglobalと銘柄別ticker_shrunkなどがある。
+- [V9の市場傾向補正モデル](scripts/v9_market_breadth_challenger.py): ticker_breadth_continuous_v1。10銘柄の20営業日前からの上昇割合が似た過去週に連続的な重みを付け、各週を独立した1件として縮小推定。元のticker_shrunk確率の銘柄別特徴を保ったまま補正する。固定仕様を事後調整しない。
+- [V9新モデルのテスト](tests/test_v9_market_breadth_challenger.py): 未来データの混入防止、週単位の集計、既存モデルと評価対象の一致を検証する。
+
+これはソースコードの控えで、株価や実データの再配布ではない。V7元コードはローカルの旧バージョンの読み込みモジュールに依存し、V9新モデルもV7と元のローカル依存ファイルを必要とするため、GitHubの単独checkoutだけでは実データを使うテストは完走しない。学習済み重みや実データは保存していない。新候補の既存履歴における成績は探索的なものであり、未知の将来での優位性を示すものではない。モデルを本番予測や売買に自動採用しない。
