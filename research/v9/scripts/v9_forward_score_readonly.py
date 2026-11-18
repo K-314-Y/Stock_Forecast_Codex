@@ -1,4 +1,8 @@
-"""Offline aggregate scoring of self-attested V9 freezes; never certifies outcomes."""
+"""Offline aggregate scoring of self-attested V9 freezes; never certifies outcomes.
+
+The legacy float disagreement count is an unverified diagnostic over scoreable
+rows with a defined V7 label. Brier scores use the exact Decimal label.
+"""
 import sys
 sys.dont_write_bytecode = True
 from pathlib import Path
@@ -25,19 +29,7 @@ BASE = dict(certification=False, official_allowed=False, model_promotion=False,
 
 
 def trading_dates(signal):
-    day = fwd.iso_day(signal)
-    def session(d):
-        require(d.year in gate.CLOSURES, 'CALENDAR')
-        return d.weekday() < 5 and d.strftime('%m-%d') not in gate.CLOSURES[d.year]
-    require(day.weekday() == 4 and session(day), 'SIGNAL')
-    dates = []
-    for offset in (3, 10):
-        monday = day + timedelta(days=offset)
-        candidates = [monday + timedelta(days=i) for i in range(5)]
-        valid = [d for d in candidates if session(d)]
-        require(bool(valid), 'CALENDAR')
-        dates.append(valid[0].isoformat())
-    return tuple(dates)
+    return gate.expected_target_dates(signal)
 
 
 def timestamp(value):
@@ -66,11 +58,13 @@ def validate_record(record):
         if key in record:
             require(type(record[key]) is str, 'METADATA')
     signal = record['asof']
+    signal_day = fwd.iso_day(signal)
+    require(signal_day > fwd.iso_day(fwd.CACHED_END), 'SIGNAL_NOT_AFTER_CACHE')
     trading_dates(signal)
     require(record['classes'] == list(v7.CLASSES) == ['FLAT', 'UP', 'DOWN'], 'CLASSES')
     require(type(record['alpha']) in (int, float) and record['alpha'] == .2, 'ALPHA')
     require(type(record['training_weeks']) is int and record['training_weeks'] >= 20, 'TRAINING')
-    require(fwd.iso_day(record['training_label_max_end']) <= fwd.iso_day(signal), 'CUTOFF')
+    require(fwd.iso_day(record['training_label_max_end']) <= signal_day, 'CUTOFF')
     require(record['status'] == 'SELF_PREREGISTERED_RESEARCH_UNCERTIFIED', 'STATUS')
     for key, expected in dict(target_observed=False, target_dates_unknown=True,
                               official_allowed=False, certification=False,
@@ -85,7 +79,8 @@ def validate_record(record):
     require(record['model_sha256'] == fwd.digest(fwd.encoded(sources)), 'HASH')
     fwd.freshness(signal, timestamp(record['timestamp_jst']))
     predictions = record['predictions']
-    require(type(predictions) is dict and bool(predictions), 'PREDICTIONS')
+    require(type(predictions) is dict and gate.MIN_ACTIVE <= len(predictions) <= gate.POOL_SIZE,
+            'PREDICTIONS')
     for code, methods in predictions.items():
         require(type(code) is str and bool(code) and type(methods) is dict
                 and set(methods) == METHODS, 'METHODS')
@@ -105,7 +100,8 @@ def score(record, outcome, now):
     require(timestamp(record['timestamp_jst']) <= now, 'CLOCK')
     result = dict(BASE, total_forecasts=len(predictions), scoreable=0,
                   missing=0, unverified_actions=0, ticker_brier=None,
-                  blend_brier=None, delta=None, comparison=None, wins=0, losses=0, ties=0)
+                  blend_brier=None, delta=None, comparison=None, wins=0, losses=0, ties=0,
+                  legacy_float_label_disagreement_count=0)
     if outcome is None:
         return dict(result, status='NO_TARGET_OUTCOMES')
     require(type(outcome) is dict and set(outcome) == {
@@ -145,10 +141,13 @@ def score(record, outcome, now):
         if a is None or b is None:
             result['missing'] += 1
             continue
+        legacy_return = b / a - 1
         with localcontext() as ctx:
             ctx.prec = 1000
             a, b = Decimal(str(a)), Decimal(str(b))
             label = 'UP' if b-a >= a/100 else 'DOWN' if b-a <= -a/100 else 'FLAT'
+        if math.isfinite(legacy_return) and v7.classify(legacy_return) != label:
+            result['legacy_float_label_disagreement_count'] += 1
         baseline.append(v7.brier(predictions[code]['ticker_shrunk'], label))
         blended.append(v7.brier(predictions[code]['blend_lightgbm'], label))
     n = len(baseline)

@@ -11,8 +11,9 @@ from unittest.mock import patch
 from scripts import v9_forward_score_readonly as s
 
 
-def fixtures():
+def fixtures(size=20):
     sources = {'synthetic.py': 'a'*64}
+    codes = [f'toy{i:02d}' for i in range(1, size+1)]
     record = dict(asof='2026-11-20', classes=['FLAT', 'UP', 'DOWN'], alpha=.2,
                   training_weeks=20, training_label_max_end='2026-11-20',
                   status='SELF_PREREGISTERED_RESEARCH_UNCERTIFIED', snapshot_sha256='b'*64,
@@ -20,13 +21,15 @@ def fixtures():
                   timestamp_jst='2026-11-20T16:00:00+09:00', target_observed=False,
                   target_dates_unknown=True, official_allowed=False, certification=False,
                   model_promotion=False, private_only=True, source_evidence_self_attested=True,
-                  predictions={'toy01': {'ticker_shrunk': [1., 0., 0.],
-                      'lightgbm_pilot30_v1': [0., 1., 0.], 'blend_lightgbm': [.8, .2, 0.]}})
+                  predictions={code: {'ticker_shrunk': [1., 0., 0.],
+                      'lightgbm_pilot30_v1': [0., 1., 0.], 'blend_lightgbm': [.8, .2, 0.]}
+                      for code in codes})
     outcome = dict(signal='2026-11-20', start_date='2026-11-24', end_date='2026-11-30',
                    observed_at_jst='2026-11-30T16:15:00+09:00',
                    source=dict(provider='synthetic', rights='private_research_only',
                                corporate_actions='reviewed', evidence_sha256='c'*64),
-                   opens=[dict(Code='toy01', start_open=100., end_open=101., corporate_action='none')])
+                   opens=[dict(Code=code, start_open=100., end_open=101., corporate_action='none')
+                          for code in codes])
     return record, outcome
 
 
@@ -49,11 +52,13 @@ class ForwardScoreTests(unittest.TestCase):
         self.assertEqual(x['wins'], 1)
 
     def test_minus_one_inclusive(self):
-        self.o['opens'][0]['end_open'] = 99
+        for row in self.o['opens']:
+            row['end_open'] = 99
         self.assertEqual(self.score()['ticker_brier'], 2.)
 
     def test_inside_flat(self):
-        self.o['opens'][0]['end_open'] = 100.999999
+        for row in self.o['opens']:
+            row['end_open'] = 100.999999
         self.assertEqual(self.score()['ticker_brier'], 0.)
         self.assertEqual(self.score()['losses'], 1)
 
@@ -67,28 +72,108 @@ class ForwardScoreTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             s.trading_dates('2027-12-24')
 
+    def test_trading_dates_uses_gate_calendar(self):
+        with patch.object(s.gate, 'expected_target_dates', return_value=('start', 'end')) as dates:
+            self.assertEqual(s.trading_dates('signal'), ('start', 'end'))
+        dates.assert_called_once_with('signal')
+
+    def test_record_signal_before_cache_end_rejected(self):
+        self.r.update(asof='2026-01-09', training_label_max_end='2026-01-09',
+                      timestamp_jst='2026-01-09T16:00:00+09:00')
+        with self.assertRaisesRegex(ValueError, 'SIGNAL_NOT_AFTER_CACHE'):
+            s.validate_record(self.r)
+
+    def test_record_signal_on_cache_end_rejected(self):
+        signal = s.fwd.CACHED_END
+        self.r.update(asof=signal, training_label_max_end=signal,
+                      timestamp_jst=f'{signal}T16:00:00+09:00')
+        with self.assertRaisesRegex(ValueError, 'SIGNAL_NOT_AFTER_CACHE'):
+            s.validate_record(self.r)
+
+    def test_record_undersized_pool_rejected(self):
+        for size in (1, 19):
+            with self.subTest(size=size):
+                self.r, self.o = fixtures(size)
+                with self.assertRaisesRegex(ValueError, 'PREDICTIONS'):
+                    self.score()
+
+    def test_record_pool_boundary_sizes_accepted(self):
+        for size in (20, 30):
+            with self.subTest(size=size):
+                self.r, self.o = fixtures(size)
+                result = self.score()
+                self.assertEqual((result['total_forecasts'], result['scoreable']), (size, size))
+                self.assertEqual(result['status'], 'SCORED_UNCERTIFIED')
+
+    def test_record_oversized_pool_rejected(self):
+        self.r, self.o = fixtures(31)
+        with self.assertRaisesRegex(ValueError, 'PREDICTIONS'):
+            self.score()
+
+    def test_legacy_float_down_boundary_disagrees_and_scores_down(self):
+        self.o['opens'][0].update(start_open=3., end_open=2.97)
+        result = self.score()
+        self.assertEqual(result['legacy_float_label_disagreement_count'], 1)
+        self.assertEqual(result['scoreable'], 20)
+        self.assertAlmostEqual(result['blend_brier'], (19 * 1.28 + 1.68) / 20)
+
+    def test_legacy_float_up_boundary_disagrees_and_scores_up(self):
+        self.o['opens'][0].update(start_open=2.7, end_open=2.727)
+        result = self.score()
+        self.assertEqual(result['legacy_float_label_disagreement_count'], 1)
+        self.assertEqual(result['scoreable'], 20)
+        self.assertAlmostEqual(result['blend_brier'], 1.28)
+        self.assertEqual(result['status'], 'SCORED_UNCERTIFIED')
+
+    def test_legacy_float_nonboundary_agrees(self):
+        self.o['opens'][0]['end_open'] = 103.
+        result = self.score()
+        self.assertEqual(result['legacy_float_label_disagreement_count'], 0)
+        self.assertEqual(result['scoreable'], 20)
+
+    def test_legacy_float_disagreements_count_only_scoreable_rows(self):
+        self.o['opens'][0].update(start_open=3., end_open=2.97)
+        self.o['opens'][1].update(start_open=2.7, end_open=2.727)
+        self.o['opens'][2].update(start_open=3., end_open=2.97, corporate_action='unverified')
+        self.o['opens'][3]['start_open'] = None
+        result = self.score()
+        self.assertEqual(result['legacy_float_label_disagreement_count'], 2)
+        self.assertEqual((result['scoreable'], result['unverified_actions'], result['missing']), (18, 1, 1))
+
+    def test_undefined_legacy_float_return_keeps_decimal_score(self):
+        self.o['opens'][0].update(start_open=1e-300, end_open=1e300)
+        result = self.score()
+        self.assertEqual(result['legacy_float_label_disagreement_count'], 0)
+        self.assertEqual(result['scoreable'], 20)
+
     def test_parity_and_duplicate_rows(self):
-        self.o['opens'][0]['Code'] = 'other'
-        self.rejects()
-        self.o['opens'] *= 2
+        for code in ('other', 'toy02'):
+            with self.subTest(code=code):
+                self.o['opens'][0]['Code'] = code
+                self.rejects()
+        self.r, self.o = fixtures()
+        self.o['opens'].pop()
         self.rejects()
 
     def test_missing_truth(self):
-        self.o['opens'][0]['start_open'] = None
+        for row in self.o['opens']:
+            row['start_open'] = None
         x = self.score()
-        self.assertEqual((x['missing'], x['scoreable'], x['wins']), (1, 0, 0))
+        self.assertEqual((x['missing'], x['scoreable'], x['wins']), (20, 0, 0))
         self.assertIsNone(x['delta'])
 
     def test_action_unverified(self):
-        self.o['opens'][0]['corporate_action'] = 'unverified'
+        for row in self.o['opens']:
+            row['corporate_action'] = 'unverified'
         x = self.score()
-        self.assertEqual((x['unverified_actions'], x['scoreable']), (1, 0))
+        self.assertEqual((x['unverified_actions'], x['scoreable']), (20, 0))
         del self.o['opens'][0]['corporate_action']
         self.rejects()
 
     def test_no_target(self):
         x = s.score(self.r, None, self.now)
         self.assertEqual(x['status'], 'NO_TARGET_OUTCOMES')
+        self.assertEqual(x['legacy_float_label_disagreement_count'], 0)
         self.assertIsNone(x['comparison'])
 
     def test_bad_classes_method_blend(self):
@@ -148,7 +233,7 @@ class ForwardScoreTests(unittest.TestCase):
             for path, value in ((p, self.r), (o, self.o)):
                 path.write_bytes(s.fwd.encoded(value))
                 path.chmod(0o600)
-            self.assertEqual(s.score_files(p, o, self.now)['scoreable'], 1)
+            self.assertEqual(s.score_files(p, o, self.now)['scoreable'], 20)
             wrong = root / 'wrong.json'
             p.rename(wrong)
             with self.assertRaises(ValueError):
@@ -193,7 +278,8 @@ class ForwardScoreTests(unittest.TestCase):
                 s.read_private_json(path)
 
     def test_tie(self):
-        self.r['predictions']['toy01'] = {k: [1, 0, 0] for k in s.METHODS}
+        for code in self.r['predictions']:
+            self.r['predictions'][code] = {k: [1, 0, 0] for k in s.METHODS}
         self.assertEqual(self.score()['ties'], 1)
 
 

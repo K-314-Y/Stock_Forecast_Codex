@@ -23,6 +23,8 @@ from scripts import v7_pilot30_expand_and_score as pilot
 require = prereg.require
 DEST = Path(__file__).resolve().parents[1] / 'forward_preregister_v9'
 CALENDAR = 'https://www.jpx.co.jp/corporate/about-jpx/calendar/'
+MIN_ACTIVE = 20
+POOL_SIZE = 30
 CLOSURES = {
     2026: set('08-11 09-21 09-22 09-23 10-12 11-03 11-23 12-31'.split()),
     2027: set('01-01 01-02 01-11 02-11 02-23 03-22 04-29 05-03 05-04 05-05 07-19 08-11 09-20 09-23 10-11 11-03 11-23 12-31'.split()),
@@ -35,9 +37,28 @@ def load_cache():
     blocks = ctx['old'] + new
     pilot.validate_blocks(blocks, ctx['identity']['codes'], ctx['calendar'])
     sessions = ctx['calendar']
-    require(len(blocks) == 30 and len(sessions) == 379
+    require(len(blocks) == POOL_SIZE and len(sessions) == 379
             and sessions[0] == '2025-01-06' and sessions[-1] == '2026-07-24', 'CACHE_COVERAGE')
     return blocks, sessions, prereg.digest(prereg.encoded(dict(old=ctx['old_hashes'], new=hashes)))
+
+
+def _is_equity_session(day):
+    require(day.year in CLOSURES, 'UNVERIFIED_CALENDAR')
+    return day.weekday() < 5 and day.strftime('%m-%d') not in CLOSURES[day.year]
+
+
+def expected_target_dates(signal):
+    """Return the first equity sessions in the two weeks after a trading Friday."""
+    day = prereg.iso_day(signal)
+    require(day.weekday() == 4 and _is_equity_session(day), 'SIGNAL_NOT_TRADING_FRIDAY')
+    dates = []
+    for offset in (3, 10):
+        monday = day + timedelta(days=offset)
+        weekdays = [monday + timedelta(days=i) for i in range(5)]
+        sessions = [d for d in weekdays if _is_equity_session(d)]
+        require(bool(sessions), 'UNVERIFIED_CALENDAR')
+        dates.append(sessions[0].isoformat())
+    return tuple(dates)
 
 
 def suffix_calendar(signal):
@@ -46,8 +67,7 @@ def suffix_calendar(signal):
     require(day <= end and end.year in CLOSURES, 'UNVERIFIED_CALENDAR')
     days = []
     while day <= end:
-        require(day.year in CLOSURES, 'UNVERIFIED_CALENDAR')
-        if day.weekday() < 5 and day.strftime('%m-%d') not in CLOSURES[day.year]:
+        if _is_equity_session(day):
             days.append(day.isoformat())
         day += timedelta(days=1)
     require(days and days[-1] == signal and end.weekday() == 4, 'SIGNAL_NOT_TRADING_FRIDAY')
@@ -67,6 +87,7 @@ def checked_now(now):
 def validate_snapshot(value, cache, signal, now):
     original, historical, _ = cache
     require(prereg.iso_day(signal) <= checked_now(now).date(), 'FUTURE_SIGNAL')
+    expected_target_dates(signal)
     require(type(value) is dict and set(value) == {'sessions', 'symbols', 'source'}, 'SCHEMA')
     source = value['source']
     require(type(source) is dict and set(source) == {
@@ -80,7 +101,7 @@ def validate_snapshot(value, cache, signal, now):
     sessions = value['sessions']
     require(type(sessions) is list and sessions == historical + suffix_calendar(signal), 'SESSION_CALENDAR')
     blocks = value['symbols']
-    require(type(blocks) is list and len(blocks) == 30, 'EXACT30')
+    require(type(blocks) is list and len(blocks) == POOL_SIZE, 'EXACT30')
     for block, old in zip(blocks, original):
         require(type(block) is dict and set(block) == {'Code', 'rows'}
                 and block['Code'] == old['Code'], 'CODE_ORDER')
@@ -94,7 +115,7 @@ def validate_snapshot(value, cache, signal, now):
             if i < len(historical):
                 require(all(row[k] == old['rows'][i][k] for k in ('O', 'C')), 'PREFIX_CHANGED')
     t = len(sessions)-1
-    require(len(asof.asof_universe(blocks, t)) >= 20, 'ACTIVE_MIN20')
+    require(len(asof.asof_universe(blocks, t)) >= MIN_ACTIVE, 'ACTIVE_MIN20')
     return blocks, sessions
 
 
@@ -115,7 +136,7 @@ def forecast(blocks, sessions):
     require(train['training_weeks'] >= 20 and type(train['label_max_end']) is int
             and 0 <= train['label_max_end'] <= t, 'TRAINING_CUTOFF')
     active = asof.asof_universe(blocks, t)
-    require(len(active) >= 20, 'ACTIVE_MIN20')
+    require(len(active) >= MIN_ACTIVE, 'ACTIVE_MIN20')
     packet = blend.predict(blocks, schedule, t)
     require(packet is not None and set(packet['predictions']) == set(active)
             and packet['training_weeks'] == train['training_weeks']

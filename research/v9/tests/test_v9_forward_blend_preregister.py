@@ -15,10 +15,10 @@ NOW = datetime(2026, 11, 20, 17, tzinfo=g.prereg.JST)
 SIGNAL = '2026-11-20'
 
 
-def fixture():
+def fixture(signal=SIGNAL):
     # Short toy prefix: validation uses the loader's prefix, never hardcoded prices.
     historical = ['2026-07-24']
-    sessions = historical + g.suffix_calendar(SIGNAL)
+    sessions = historical + g.suffix_calendar(signal)
     old = [{'Code': 'toy'+str(i), 'rows': [{'O': 1., 'C': 1.}]} for i in range(30)]
     blocks = [{'Code': b['Code'], 'rows': [{'O': 1., 'C': 1.} for _ in sessions]} for b in old]
     value = dict(sessions=sessions, symbols=blocks, source=dict(
@@ -64,6 +64,35 @@ class GateTests(unittest.TestCase):
         self.assertNotIn('2027-01-01', g.suffix_calendar('2027-01-08'))
         with self.assertRaises(ValueError):
             g.suffix_calendar('2028-01-07')
+
+    def test_target_dates_skip_next_monday_holiday(self):
+        self.assertEqual(g.expected_target_dates(SIGNAL), ('2026-11-24', '2026-11-30'))
+
+    def test_snapshot_accepts_verified_late_december_horizon(self):
+        signal = '2027-12-17'
+        self.assertEqual(g.expected_target_dates(signal), ('2027-12-20', '2027-12-27'))
+        value, cache = fixture(signal)
+        now = datetime(2027, 12, 17, 17, tzinfo=g.prereg.JST)
+        self.assertEqual(g.validate_snapshot(value, cache, signal, now)[1][-1], signal)
+
+    def test_snapshot_rejects_unverified_target_year(self):
+        signal = '2027-12-24'
+        value, cache = fixture(signal)
+        now = datetime(2027, 12, 24, 17, tzinfo=g.prereg.JST)
+        with self.assertRaisesRegex(ValueError, 'UNVERIFIED_CALENDAR'):
+            g.validate_snapshot(value, cache, signal, now)
+
+    def test_preregistration_blocks_unverified_year_before_forecast(self):
+        signal = '2027-12-24'
+        self.value, cache = fixture(signal)
+        self.write()
+        now = datetime(2027, 12, 24, 17, tzinfo=g.prereg.JST)
+        with patch.object(g, 'forecast') as forecast, patch.object(g.prereg, 'publish') as publish:
+            with self.assertRaisesRegex(ValueError, 'UNVERIFIED_CALENDAR'):
+                g.preregister(self.snapshot, signal, cache, now, self.dest, clock=lambda: now)
+        forecast.assert_not_called()
+        publish.assert_not_called()
+        self.assertFalse(self.dest.exists())
 
     def test_missed_september_session(self):
         self.value['sessions'].remove('2026-09-24')
