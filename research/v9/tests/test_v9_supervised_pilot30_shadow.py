@@ -6,8 +6,10 @@ import io
 import json
 import math
 import socket
+import tempfile
 import unittest
 from contextlib import redirect_stdout, redirect_stderr
+from pathlib import Path
 from unittest.mock import patch
 import numpy as np
 from scripts import v9_supervised_pilot30_shadow as pilot
@@ -240,32 +242,44 @@ class LocalIntegrationTest(unittest.TestCase):
             return packet
         import os
         real_open = os.open
+        write_flags = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
         def readonly_open(path, flags, *args, **kwargs):
-            self.assertEqual(flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT |
-                                     os.O_TRUNC | os.O_APPEND), 0)
+            self.assertEqual(flags & write_flags, 0)
             return real_open(path, flags, *args, **kwargs)
+        active = [True]
         def audit_open(event, args):
-            if event == 'open' and args[2] & (os.O_WRONLY | os.O_RDWR | os.O_CREAT |
-                                             os.O_TRUNC | os.O_APPEND):
+            if active[0] and event == 'open' and args[2] & write_flags:
                 raise AssertionError('FILE_WRITE')
-        # Audit hook remains read-only for the remainder of this test process.
         sys.addaudithook(audit_open)
-        with patch.object(socket, 'socket', side_effect=AssertionError('NETWORK')), \
-             patch.object(os, 'open', side_effect=readonly_open), \
-             patch.object(pilot, 'predict', side_effect=checked_predict), \
-             redirect_stdout(out), redirect_stderr(out):
-            result = pilot.run()
-        self.assertEqual(len(set(signals)), 46)
-        self.assertEqual(out.getvalue(), '')
-        self.assertEqual((result['stocks'], result['excluded_missing'], result['sessions']), (28, 2, 379))
-        self.assertFalse(result['training_eligible'])
-        self.assertFalse(result['independent_holdout'])
-        self.assertEqual((result['evaluation']['weeks'], result['evaluation']['rows']), (46, 1288))
-        self.assertEqual(set(result['evaluation']['metrics']), set(pilot.METHODS))
-        encoded = json.dumps(result, allow_nan=False)
-        for forbidden in ('predictions', 'ticker', '2025-', '2026-'):
-            if forbidden != 'ticker':
-                self.assertNotIn(forbidden, encoded)
+        try:
+            with self.assertRaisesRegex(AssertionError, 'FILE_WRITE'):
+                sys.audit('open', '/tmp/v9-fake-write-test', None, os.O_CREAT | os.O_WRONLY)
+            with patch.object(socket, 'socket', side_effect=AssertionError('NETWORK')), \
+                 patch.object(os, 'open', side_effect=readonly_open), \
+                 patch.object(pilot, 'predict', side_effect=checked_predict), \
+                 redirect_stdout(out), redirect_stderr(out):
+                result = pilot.run()
+            self.assertEqual(len(set(signals)), 46)
+            self.assertEqual(out.getvalue(), '')
+            self.assertEqual((result['stocks'], result['excluded_missing'], result['sessions']), (28, 2, 379))
+            self.assertFalse(result['training_eligible'])
+            self.assertFalse(result['independent_holdout'])
+            self.assertEqual((result['evaluation']['weeks'], result['evaluation']['rows']), (46, 1288))
+            self.assertEqual(set(result['evaluation']['metrics']), set(pilot.METHODS))
+            encoded = json.dumps(result, allow_nan=False)
+            for forbidden in ('predictions', 'ticker', '2025-', '2026-'):
+                if forbidden != 'ticker':
+                    self.assertNotIn(forbidden, encoded)
+        finally:
+            active[0] = False
+
+    def test_zz_audit_scope_closes_after_test(self):
+        # Run after the protected integration in unittest's default order.
+        with tempfile.TemporaryDirectory(dir='/tmp') as directory:
+            path = Path(directory) / 'synthetic.bin'
+            contents = b'synthetic audit scope check'
+            path.write_bytes(contents)
+            self.assertEqual(path.read_bytes(), contents)
 
 
 if __name__ == '__main__':
