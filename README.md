@@ -1,238 +1,91 @@
-# Stock_Forecast_Codex
+# Stock Forecast Codex
 
-日本株Core6を対象に、**UP / FLAT / DOWN の3クラス確率を日次で予測し、固定・保存・後日評価する研究用システム**です。
-市場研究・確率予測・モデル比較・事後評価を目的とし、自動売買・売買推奨・投資助言は目的としません。
+日本株の価格データを用いて、値動きの確率予測、モデル比較、時系列検証を行う研究用ソフトウェアです。自動売買や投資助言を行うシステムではありません。
 
-## What this project does
+## 現在の状態（2026-12-17）
 
-対象立会日の寄付きから大引けまでの値動きを、検証済み履歴・前立会日のFresh価格・固定済みモデル設定から予測します。
-必要入力が揃った銘柄・モデルだけを実行し、使用入力・model/version・git commitとともにForecastを保存・Freezeします。
-Outcome確定後の評価は別工程です。日次入口は履歴取得・学習・Scoringまで自動実行しません。
+主要実装を公開版 main に統合済みです。実装の存在、回帰テストの成功、実市場での予測性能はそれぞれ別のものとして扱います。実データの整備、新しいモデルの学習・精度検証、継続的な日次稼働の確認は未完了です。
 
-## Core6
+| 機能 | 内容 | 状態 |
+|---|---|---|
+| Core6 Official | 日次3クラス確率予測（UP / FLAT / DOWN）、保存、Freeze | 実装・回帰検証済み。実行には認可済み入力が必要 |
+| Core6 Shadow | ロジスティック回帰・LightGBMの比較 | 実装済み。適格な学習済みartifactが必要 |
+| Scanner | 候補銘柄の抽出・ランキング・研究用評価 | コード・回帰検証済み。実運用や成績は未確定 |
+| Small MVP | 小規模銘柄群の仮想取引・オフライン検証 | 実装・回帰検証済み。実履歴での学習認可は別工程 |
+| V3暫定研究 | ニュース・適時開示・イベント・Jev処理 | 合成データの回帰検証済み。Officialへの自動統合なし |
+| Personal Shadow | 個別研究設定、提案・学習準備状況の確認 | 実装・回帰検証済み。正式予測や運用開始を意味しない |
 
-| Code | Company |
+V9/V10の追加研究・個人用データ・ローカル実験は、この公開版と区別します。公開mainに含まれていない研究ブランチの内容を統合済みとは扱いません。
+
+## 構成
+
+| パス | 役割 |
 |---|---|
-| 6857 | Advantest |
-| 7203 | Toyota Motor |
-| 8306 | Mitsubishi UFJ Financial Group |
-| 1605 | INPEX |
-| 9433 | KDDI |
-| 3197 | Skylark Holdings |
+| engine/ | 予測エンジン、入力判定、学習・保存・評価の基盤 |
+| models/ | 予測モデルの実装 |
+| config/ | モデル・provider登録、研究用設定 |
+| providers/ | 外部データ接続の実装 |
+| scripts/ | CLI、検証、データ登録、運用補助 |
+| research/scanner/ | 銘柄抽出・Forward Shadow研究 |
+| research/small_mvp/ | 小規模オフライン検証 |
+| テスト/v3_provisional/ | ニュース・イベントの独立研究 |
+| tests/ | 回帰テスト |
+| docs/ | 設計・運用資料 |
 
-## Design principle
+Core6の対象は 6857、7203、8306、1605、9433、3197。その他の研究の対象銘柄と混同しません。モデルと入力の定義は [モデル登録](config/model_registry.json)、[provider登録](config/provider_registry.json) を参照してください。
 
-**問題が起きた範囲だけ止める。** 独立して実行できる他の銘柄・モデルは継続します。
+## 実行・テスト
 
-| 問題の範囲 | 扱い |
-|---|---|
-| target固有の入力失敗 | `TARGET_SKIP` |
-| model固有の入力不足・モデル利用不能 | `MODEL_SKIP` |
-| 未使用データの不足 | `WARN` / ignore |
-| システム全体の信頼性が壊れた場合のみ | Global Stop (`GLOBAL_STOP`) |
+リポジトリ直下でPython環境を作り、必要な依存関係を導入します。今回の検証ではPython 3.14を利用しました。
 
-時刻異常・時計の巻き戻りは全体停止の対象です。個別入力や個別Freezeの失敗を全体停止へ広げません。
-必要入力だけを検証し、欠損を推測や補間で埋めません。
-
-## Current architecture
-
-```text
-run_daily
-  ↓
-parallel_runner
-  ↓
-Model Registry
-  ↓
-Input Resolver
-  ↓
-required_inputs判定
-  ↓
-OFFICIAL_MODEL / SHADOW_MODEL
-  ↓
-Forecast保存
-  ↓
-Freeze
-  ↓
-local_results共有出力
-```
-
-日次入口は `scripts.run_daily_forward.run_daily`、低水準APIは `engine.parallel_runner.run_forward`。
-Registryがモデルと必要入力を宣言し、Resolverが認可済みrouteからその入力を解決します。
-詳細は [ARCHITECTURE](docs/ARCHITECTURE.md) を参照してください。
-
-## Models
-
-[Model Registry](config/model_registry.json) の現在の `ACTIVE` モデルです。
-Roleは運用上の名称で、JSONの `role` はそれぞれ `OFFICIAL` / `SHADOW` です。
-
-| Role | Model ID | Version | Status | Required Inputs |
-|---|---|---|---|---|
-| OFFICIAL_MODEL | equal-linear-pool-v1 | equal-linear-pool-v2 | ACTIVE | `JP_EQUITY_PRICE_FEATURES`, `FROZEN_BASELINE_TABLES` |
-| SHADOW_MODEL | multinomial-logistic-v1 | multinomial-logistic-v1 | ACTIVE | `JP_EQUITY_PRICE_FEATURES` |
-| SHADOW_MODEL | lightgbm-multiclass-v1 | lightgbm-multiclass-v1 | ACTIVE | `JP_EQUITY_PRICE_FEATURES` |
-
-Officialは正式評価用、Shadowは比較・研究用です。**ShadowはOfficialの自動代替ではありません。**
-Officialが実行不能でも適格なShadowは継続できます。Shadowには既存の適格な学習済みFreeze artifactの明示指定が必要で、未指定なら `MODEL_SKIP` です。通常CLIはShadow artifactを指定しません。
-
-## Data sources
-
-### Historical
-
-```text
-JPX official acquisition → validation → OFFICIAL_VALIDATED
-  → retention → historical_close_bridge → Forward history
-```
-
-正式JPX sourceを使い、source・hash・session・schema・Core6を検証します。
-retention登録はcreate-onlyで、同一内容はidempotent、conflictは上書きしません。
-取得・retention登録・bridge登録・Forward history更新は明示的な別操作です。日次Forecastは登録済みの認証済み履歴を読みます。
-
-### Fresh
-
-```text
-bigdata-fmp-fresh → live adapter → Bigdata tool host
-  → find_securities → bigdata_company_tearsheet
-  → normalized Fresh → Fresh validation
-```
-
-現在の外部価格routeはBigdata/FMPです。前立会日の価格を取得し、銘柄・session・provider・通貨・時刻・予測時点での利用可能性を検証します。
-`providers.jp.bigdata.live:fetch_company_overview` はrepository内部の同期callbackです。
-外部公開toolは `find_securities` と `bigdata_company_tearsheet` で、callback名とは区別します。
-providerのraw responseは保存せず、Freshは当該実行のメモリ内で一度だけ使います。
-実応答が検証を通るかは取得時に判定します。詳細は [Live Adapter](docs/BIGDATA_FMP_LIVE_ADAPTER.md) を参照してください。
-
-## Official Forecast lifecycle
-
-**Forecast生成だけではOfficialではありません。**
-
-```text
-generate → save → Freeze成功
-```
-
-保存・checksum/readback・時刻確認・永続化・Freeze receiptの検証を完了したものだけが正式Forecastです。
-Freeze失敗targetは `UNFROZEN` 等として扱い、Official成立には数えません。
-同一session / targetのFreeze済みOfficialはimmutableで、モデル変更や再実行でも上書き・差替えしません。
-通常入口に訂正再計算・replay用の実行APIはありません。
-
-## Time and cutoff
-
-- 内部timestamp: **UTC**。市場ルール・session日付判定: **Asia/Tokyo**。
-- Official cutoff: **08:45 JST**。境界を含む08:45以降の新規Official生成・Freezeは禁止です。
-- 対象立会日のcutoff前だけ実行でき、過去sessionのOfficial backfillは禁止です。Shadow Forwardにも同じ時間制約を適用します。
-- naive datetimeはfail-closed。UTC/JSTを未変換のcalendar dateで比較しません。
-
-timezone・Fresh時刻検証の詳細は [DAILY_FORECAST_REFACTOR](docs/DAILY_FORECAST_REFACTOR.md) を参照してください。
-
-## Running
-
-repository rootで、設定済みのPython環境 `.venv` と認可済みBigdata toolsを利用します。
-検証済みcalendar・登録済みhistory・固定済みthreshold/baseline等のlocal入力も必要です。Git checkoutだけではruntime入力は揃いません。
-CLIの確認は取得を伴いません。
-
-```bash
+~~~bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements-parallel-models.txt
 .venv/bin/python -m scripts.run_daily_forward --help
-```
+~~~
 
-Live実行には、Python CLIとBigdata toolsをJSONLで中継するhostを一緒に起動します。
-以下はtool-enabled環境の `functions.exec` 用テンプレートです。`targetSession` を実行当日の対象立会日に置換し、08:45 JST前に実行します。
+ヘルプ表示は取得・予測生成を実行しません。テストの入口は以下です。
 
-```javascript
-const targetSession = "YYYY-MM-DD";
-const source = await tools.exec_command({
-  cmd: "cat scripts/bigdata_tool_host.js", max_output_tokens: 5000
-});
-if (source.exit_code !== 0) throw new Error("HOST_SOURCE_UNAVAILABLE");
-const serve = Function(source.output + "; return serveBigdataTools;")();
-const initial = await tools.exec_command({
-  cmd: `.venv/bin/python -u -m scripts.run_daily_forward --target-session ${targetSession} --fetcher providers.jp.bigdata.live:fetch_company_overview --fresh-max-attempts 3 --execute`,
-  tty: true, yield_time_ms: 1000, max_output_tokens: 2000
-});
-const result = await serve(tools, initial, {
-  deadline: `${targetSession}T08:45:00+09:00`, requestTimeoutMs: 20000
-});
-text(result);
-```
+~~~bash
+.venv/bin/python -m unittest discover -s tests -p 'test_*.py'
+.venv/bin/python -m unittest discover -s 'テスト/v3_provisional' -p 'test_*.py'
+node --test tests/test_download_jpx_visible_chrome.cjs
+~~~
 
-`--execute` が実行の明示指定、`--fresh-max-attempts 3` は初回を含む最大3回の即時retry上限です（既定1回）。
-hostは `tty: true` のプロセスを接続し、cutoffまでの残時間内で公開toolsを中継します。通常shellでPython CLIを単独起動するだけでは接続できません。
-詳細は [Bigdata live hostの接続手順](docs/BIGDATA_FMP_LIVE_ADAPTER.md) を参照してください。
+一部の既存テストはGit管理外の市場カレンダー・過去検証ファイル・ローカル入力を必要とします。公開リポジトリのcloneだけで全件が通るとは限りません。欠損を架空の実データで補完しないでください。
 
-## Outputs
+### 2026-12-17 ローカル検証実績
 
-### Canonical artifacts
+| テスト | 結果 |
+|---|---:|
+| 本番リポジトリのPython全体回帰 | 1,344件合格 |
+| V3暫定機能 | 1,237件合格 |
+| Scanner | 327件合格 / 2件スキップ |
+| Small MVP | 104件合格 |
+| 公開向けパス修正後のPython追加回帰 | 47件合格 |
+| Node.js | 17件合格 |
 
-`data/` 以下のForecast / Freeze runtime artifactが **canonical source of truth** です。以下は保存先テンプレートです。
+対象範囲は重複し得るため、合計を独立したテスト件数として扱いません。これは過去の実行ログに基づく結果であり、最新の市場予測精度を示すものではありません。
 
-| 内容 | 保存先 |
-|---|---|
-| Official | `data/forecasts/daily_forward_v1/SESSION/OFFICIAL/TARGET/` |
-| Shadow | `data/forecasts/daily_forward_v1/SESSION/SHADOW/MODEL/VERSION/TARGET/` |
-| run結果・SKIP証跡 | `data/forecasts/daily_forward_v1/runs/RUN_ID/run.json` |
+## データと予測の運用
 
-銘柄別folderに `forecast.json`、Freeze receiptの `receipt.json`、各 `.sha256` を保存します。
-正式readerがForecastとreceiptの整合性を検証します。
+- Core6 Officialの予測は対象立会日08:45 JSTより前に行い、保存・チェックサム・Freeze receiptの確認を経て確定します。これは予測仕様の締切であり、開発作業の時間制限ではありません。
+- JPXの過去履歴とBigdata/FMPのFresh入力を区別し、provider・銘柄・立会日・利用可能時刻を検証します。研究用J-Quants経路の実データ整備・学習資格は個別に確認します。
+- PIT（Point-in-Time、当時利用可能だった情報だけを用いる時点整合性）を保ち、未来情報・欠損・遅着を無条件に補完しません。
+- 入力不足は対象銘柄またはモデル単位で停止します。時計異常など全体の信頼性が壊れる場合のみ全体停止します。
+- Forecast生成、Freeze、Outcome評価、モデル学習は別工程です。研究結果やShadowをOfficialに自動昇格させません。
 
-### local_results
+公開Gitにはコード、設定例、合成テストを置き、認証情報、個人用設定、権利未確認の生データ、正式予測・結果・モデルartifactはローカル管理とします。
 
-`local_results/` は**人間・他メンバーとの共有用出力**で、Git管理外です。日次入口が自動出力します。
+## 開発方針
 
-```text
-local_results/
-└── YYYY-MM-DD/                # target session
-    └── official_forecast/
-        ├── summary.md
-        ├── result.json
-        ├── manifest.json
-        └── checksums.sha256
-```
+mainを公開版の基準とし、新規実装は用途別の短命な開発ブランチで行います。統合済みブランチは整理し、未統合の研究と過去の基準は識別して保持します。テストに失敗した変更を合格として扱わず、履歴の強制上書きを行いません。
 
-`summary.md` は閲覧用、`result.json` は主要結果、`manifest.json` は正式artifactの参照・hash、`checksums.sha256` は共有ファイルの整合確認用です。
-共有出力自体はOfficial成立の証明ではありません。出力失敗はWARNで、成立済みForecastを取り消しません。
-詳細は [LOCAL_RESULTS_POLICY](docs/LOCAL_RESULTS_POLICY.md) を参照してください。
+次の優先順位は、利用条件を満たす実株価の整備、時系列学習データの検証、試験学習、アウトオブサンプル（学習に使っていない期間）での比較です。実市場の精度は検証後に記録します。
 
-## Repository layout
+## 参照
 
-| Directory | 内容 |
-|---|---|
-| `engine/` | 予測・入力解決・保存 |
-| `providers/` | 外部・公式データadapter |
-| `models/` | モデル実装 |
-| `config/` | model・運用設定 |
-| `scripts/` | 実行入口・tool host・sensor |
-| `tests/` | offline / regression tests |
-| `data/` | canonical runtime data（Git管理外） |
-| `local_results/` | 共有結果（Git管理外） |
-| `docs/` | 詳細設計・監査資料 |
-
-## Evaluation
-
-主指標は **multiclass Brier Score**（3クラスの二乗誤差の和、3で割らない）です。
-
-| Forecast数 | 成熟度表示 |
-|---|---|
-| 0–19 | EXPERIMENTAL |
-| 20–59 | EARLY |
-| 60+ | COMPARABLE |
-
-これは表示上の評価ラベルで、実行停止条件ではありません。
-
-## Git workflow
-
-`main` はaccepted / formal code、development branchは実装・検証用です。
-mainへの反映は人間の確認後に行います。**main code ≠ currently selected OFFICIAL_MODEL** であり、mergeとモデル選択は別の判断です。
-市場raw data・runtime artifact・共有結果・credentialはcommitしません。
-
-## Legacy / audit components
-
-過去のGeneration、reviewed release、旧monitor binding、旧acquisition gate、PRIMARY/STOP系の一部は、過去artifactの再現・hash/path互換・回帰検証のため保持されています。
-通常の日次Forecast経路の実行gateには使いません。互換readerが既存Officialとの重複防止等を担います。
-Monitorはpublication/source observation・event logging等のsensor側で、`current_stops_v2.json` は監査用途でありexecution authorityではありません。
-詳細は [REPOSITORY_INVENTORY](docs/REPOSITORY_INVENTORY.md) を参照してください。
-
-## Further documentation
-
-- [ARCHITECTURE](docs/ARCHITECTURE.md) — 現役経路と保存場所
-- [REPOSITORY_INVENTORY](docs/REPOSITORY_INVENTORY.md) — 現役・legacy・監査用途の分類
-- [DAILY_FORECAST_REFACTOR](docs/DAILY_FORECAST_REFACTOR.md) — 日次API・入力解決・Freeze・時刻検証
-- [BIGDATA_FMP_LIVE_ADAPTER](docs/BIGDATA_FMP_LIVE_ADAPTER.md) — 公開toolsと内部callback、live host接続
-- [LOCAL_RESULTS_POLICY](docs/LOCAL_RESULTS_POLICY.md) — 共有出力とcanonical artifactの関係
+- [運用の入口](00_START_HERE.md)
+- [設計](docs/ARCHITECTURE.md)
+- [Bigdata / FMP接続](docs/BIGDATA_FMP_LIVE_ADAPTER.md)
+- [Gemini/Agyレビュー運用](docs/GEMINI_BEFORE_IMPLEMENTATION.md)
