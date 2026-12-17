@@ -1,0 +1,22 @@
+# Disabled-by-default systemd service template for isolated v10 SYNTHETIC-ONLY retraining.
+# Do NOT enable for real/production data. Separate from engine/parallel_training.py
+# and separate from all official training/promotion gates.
+
+[Unit]
+Description=Stock v10 Scheduled Retraining (Isolated Synthetic-Only Dry Run)
+After=local-fs.target
+# Extra fail-closed guard: unit will not execute unless operator explicitly creates this marker file
+# AND sets enabled=true in the JSON config.
+ConditionPathExists=/etc/stock-v10/synthetic-retraining.enabled
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/stock-v10
+Environment=V10_SYNTHETIC_RETRAINING_MODE=synthetic_only
+ExecStart=/usr/bin/python3 -m engine.v10_scheduled_retraining --config /etc/stock-v10/v10_retraining.json --manifest /var/lib/stock-v10/synthetic_inbox/manifest.json --output-dir /var/lib/stock-v10/synthetic_retraining_out --enable-synthetic-retraining --synthetic-only
+Restart=no
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadOnlyPaths=/etc/stock-v10 /var/lib/stock-v10/synthetic_inbox
+ReadWritePaths=/var/lib/stock-v10/synthetic_retraining_out
