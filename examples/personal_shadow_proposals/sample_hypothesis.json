@@ -1,0 +1,144 @@
+{
+  "artifact_kind": "CONFIGURATION_HYPOTHESIS_ONLY",
+  "auto_apply": false,
+  "changes": [
+    {
+      "after": 40,
+      "before": null,
+      "path": "/display_priorities/earnings"
+    },
+    {
+      "after": 25,
+      "before": null,
+      "path": "/display_priorities/macro"
+    },
+    {
+      "after": 35,
+      "before": 80,
+      "path": "/display_priorities/news"
+    },
+    {
+      "after": null,
+      "before": 20,
+      "path": "/display_priorities/technical"
+    },
+    {
+      "after": "HOLD_PERSONAL_PREDICTION",
+      "before": "REPORT_UNAVAILABLE",
+      "path": "/missing_policy"
+    },
+    {
+      "after": 15,
+      "before": null,
+      "path": "/prediction_weights/earnings"
+    },
+    {
+      "after": 20,
+      "before": null,
+      "path": "/prediction_weights/fundamental"
+    },
+    {
+      "after": 20,
+      "before": null,
+      "path": "/prediction_weights/macro"
+    },
+    {
+      "after": 15,
+      "before": 30,
+      "path": "/prediction_weights/news"
+    },
+    {
+      "after": 20,
+      "before": 70,
+      "path": "/prediction_weights/technical"
+    },
+    {
+      "after": 10,
+      "before": null,
+      "path": "/prediction_weights/volume"
+    },
+    {
+      "after": "example-multi-factor",
+      "before": "example-chart-news",
+      "path": "/profile_id"
+    },
+    {
+      "after": "HIGH",
+      "before": "LOW",
+      "path": "/selection/risk_tolerance"
+    },
+    {
+      "after": "SCANNER500",
+      "before": "CORE6",
+      "path": "/selection/universe"
+    }
+  ],
+  "evidence": {
+    "basis": "TASK_BASELINE_NOT_MEASURED_BY_THIS_TOOL",
+    "official_joined_rows": 0,
+    "status": "NO_VALIDATED_FORWARD_EVIDENCE",
+    "training_pit_rows": 0
+  },
+  "expected_improvement": null,
+  "forecast_generated": false,
+  "official_mutated": false,
+  "payload_sha256": "03ba5f1c29ec59283a4a57cbb0f6fff7c6ba2cf5c6277f57ef87ee39f3bf5dd6",
+  "performance_benefit": "UNVERIFIED",
+  "reason": "NO_VALIDATED_FORWARD_EVIDENCE",
+  "registry_sha256": "175d2ece3bc8875a150b7e32185933d05141763be77a63980828f39b11ea02eb",
+  "schema_version": "personal-shadow-proposal-v1",
+  "sources": {
+    "candidate": {
+      "file_sha256": "7f550cdd41dc585bd756ca4dee076fce70b3e82dec5a0342641f0855fac0b8a9",
+      "profile": {
+        "display_priorities": {
+          "earnings": 40,
+          "macro": 25,
+          "news": 35
+        },
+        "missing_policy": "HOLD_PERSONAL_PREDICTION",
+        "prediction_weights": {
+          "earnings": 15,
+          "fundamental": 20,
+          "macro": 20,
+          "news": 15,
+          "technical": 20,
+          "volume": 10
+        },
+        "profile_id": "example-multi-factor",
+        "schema_version": "personal-shadow-profile-v2",
+        "selection": {
+          "horizon": "1D_INTRADAY",
+          "risk_tolerance": "HIGH",
+          "universe": "SCANNER500"
+        }
+      },
+      "profile_id": "example-multi-factor",
+      "read_at_utc": "2026-10-26T00:32:23.825853+00:00"
+    },
+    "current": {
+      "file_sha256": "a06552e7da0e3ffc98c9f77af73ff4df8510bfcbaa1fbe1eea0622553adc2ea0",
+      "profile": {
+        "display_priorities": {
+          "news": 80,
+          "technical": 20
+        },
+        "missing_policy": "REPORT_UNAVAILABLE",
+        "prediction_weights": {
+          "news": 30,
+          "technical": 70
+        },
+        "profile_id": "example-chart-news",
+        "schema_version": "personal-shadow-profile-v2",
+        "selection": {
+          "horizon": "1D_INTRADAY",
+          "risk_tolerance": "LOW",
+          "universe": "CORE6"
+        }
+      },
+      "profile_id": "example-chart-news",
+      "read_at_utc": "2026-10-26T00:32:23.825853+00:00"
+    }
+  },
+  "status": "DRAFT_AWAITING_USER_APPROVAL"
+}

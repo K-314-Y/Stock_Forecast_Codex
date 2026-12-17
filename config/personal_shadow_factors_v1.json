@@ -1,0 +1,35 @@
+{
+  "schema_version": "personal-shadow-factor-registry-v1",
+  "factors": [
+    {
+      "id": "technical",
+      "name": "チャート・価格分析",
+      "category": "MARKET"
+    },
+    {
+      "id": "news",
+      "name": "ニュース・適時開示",
+      "category": "INFORMATION"
+    },
+    {
+      "id": "fundamental",
+      "name": "財務・業績",
+      "category": "FUNDAMENTAL"
+    },
+    {
+      "id": "macro",
+      "name": "為替・金利・マクロ",
+      "category": "MACRO"
+    },
+    {
+      "id": "volume",
+      "name": "出来高・需給",
+      "category": "MARKET"
+    },
+    {
+      "id": "earnings",
+      "name": "決算・ガイダンス",
+      "category": "FUNDAMENTAL"
+    }
+  ]
+}

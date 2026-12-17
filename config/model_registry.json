@@ -1,0 +1,103 @@
+{
+  "schema_version": "daily-model-registry-v1",
+  "models": [
+    {
+      "required_inputs": [
+        "JP_EQUITY_PRICE_FEATURES",
+        "FROZEN_BASELINE_TABLES"
+      ],
+      "target_scope": [
+        "6857",
+        "7203",
+        "8306",
+        "1605",
+        "9433",
+        "3197"
+      ],
+      "role": "OFFICIAL",
+      "implementation": "equal_linear_pool",
+      "model_id": "equal-linear-pool-v1",
+      "version": "equal-linear-pool-v1",
+      "status": "RETIRED",
+      "logic_hashes": {},
+      "legacy_spec": "config/primary_forward_trial_v1.json"
+    },
+    {
+      "required_inputs": [
+        "JP_EQUITY_PRICE_FEATURES",
+        "FROZEN_BASELINE_TABLES"
+      ],
+      "target_scope": [
+        "6857",
+        "7203",
+        "8306",
+        "1605",
+        "9433",
+        "3197"
+      ],
+      "role": "OFFICIAL",
+      "implementation": "equal_linear_pool",
+      "model_id": "equal-linear-pool-v1",
+      "version": "equal-linear-pool-v2",
+      "status": "ACTIVE",
+      "logic_hashes": {
+        "models/linear_pool/__init__.py": "943ece0f19337b41cce9718e28d46135e523671c7c4456c8dc036cc22b705f1a",
+        "engine/minimal_trial.py": "773583ec939ec81355f52046022aeec16d2a9c2a36aebe617501aae57621305b",
+        "config/baseline_spec.json": "2e313c743ee7a863fb59fd851a7c0ec216b1fddc3a73e373f521f9d9ee763b8c",
+        "config/threshold_spec.json": "0cec1a9c6322f50a7893b6da73e2068b5f6877d92f4af5cc8067fd92a43309b6",
+        "engine/parallel_runner.py": "d775cc9b589d99d088141a7a77d4953fd5b8985809e71a286199cbe21d10da37",
+        "engine/forward_trial_inputs.py": "7a4841637bfe87ee25be17b2f692f1c0203035f131c1c36ed33e3a2df285144e"
+      }
+    },
+    {
+      "model_id": "multinomial-logistic-v1",
+      "version": "multinomial-logistic-v1",
+      "required_inputs": [
+        "JP_EQUITY_PRICE_FEATURES"
+      ],
+      "target_scope": [
+        "6857",
+        "7203",
+        "8306",
+        "1605",
+        "9433",
+        "3197"
+      ],
+      "role": "SHADOW",
+      "status": "ACTIVE",
+      "implementation": "frozen_price9",
+      "logic_hashes": {
+        "models/logistic/__init__.py": "0db9360ba475f91c75a58754ae635aada6f686ce677037475febf34744ab4316",
+        "engine/parallel_models.py": "4ac678d349c705bfc6cecaf8dfdb61e578dd1c1562e319f9e824dd8be162cac7",
+        "engine/minimal_trial.py": "773583ec939ec81355f52046022aeec16d2a9c2a36aebe617501aae57621305b",
+        "engine/parallel_runner.py": "d775cc9b589d99d088141a7a77d4953fd5b8985809e71a286199cbe21d10da37",
+        "engine/forward_trial_inputs.py": "7a4841637bfe87ee25be17b2f692f1c0203035f131c1c36ed33e3a2df285144e"
+      }
+    },
+    {
+      "model_id": "lightgbm-multiclass-v1",
+      "version": "lightgbm-multiclass-v1",
+      "required_inputs": [
+        "JP_EQUITY_PRICE_FEATURES"
+      ],
+      "target_scope": [
+        "6857",
+        "7203",
+        "8306",
+        "1605",
+        "9433",
+        "3197"
+      ],
+      "role": "SHADOW",
+      "status": "ACTIVE",
+      "implementation": "frozen_price9",
+      "logic_hashes": {
+        "models/lightgbm/__init__.py": "a4e451ef337a129905a5b7d359538095ec0991174173e9bc01695dc14e912eff",
+        "engine/parallel_models.py": "4ac678d349c705bfc6cecaf8dfdb61e578dd1c1562e319f9e824dd8be162cac7",
+        "engine/minimal_trial.py": "773583ec939ec81355f52046022aeec16d2a9c2a36aebe617501aae57621305b",
+        "engine/parallel_runner.py": "d775cc9b589d99d088141a7a77d4953fd5b8985809e71a286199cbe21d10da37",
+        "engine/forward_trial_inputs.py": "7a4841637bfe87ee25be17b2f692f1c0203035f131c1c36ed33e3a2df285144e"
+      }
+    }
+  ]
+}

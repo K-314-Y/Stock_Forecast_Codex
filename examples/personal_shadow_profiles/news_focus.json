@@ -1,0 +1,20 @@
+{
+  "schema_version": "personal-shadow-profile-v1",
+  "profile_id": "news-focus",
+  "prediction_weights": {
+    "technical": 20,
+    "news": 70,
+    "fundamental": 10
+  },
+  "display_priorities": {
+    "technical": 10,
+    "news": 80,
+    "fundamental": 10
+  },
+  "selection": {
+    "universe": "CORE6",
+    "horizon": "1D_INTRADAY",
+    "risk_tolerance": "MEDIUM"
+  },
+  "missing_policy": "REPORT_UNAVAILABLE"
+}

@@ -1,0 +1,11 @@
+[Unit]
+Description=Schedule readiness recording only (no training)
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 21:15:00 Asia/Tokyo
+Persistent=false
+AccuracySec=1min
+Unit=stock-shadow-training-readiness.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,7 @@
+/rankings/
+/outcomes/
+/reviews/
+.pending-*
+
+# Raw transport outputs (including synthetic smoke outputs); fixture source is under tests/
+/inputs/

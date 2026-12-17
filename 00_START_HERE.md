@@ -1,36 +1,61 @@
 # 00_START_HERE — 通常Runの最小入口
 
-通常Runはこのファイルから開始する。最初からMASTER_PROMPT・analysis・全configを読まない。
+通常Runはこのファイルから開始する。最初からMASTER_PROMPT・analysis・全config・過去ログを読まない。
+運用方針の正本は `docs/OPERATING_POLICY.md`。
 
-## 最初に読む
-1. state/runtime/runtime_snapshot.json
+日次コード入口は `engine.parallel_runner.run_forward`。`config/model_registry.json` の
+ACTIVEモデルとその `required_inputs` だけを対象にする。API・保存形式・移行境界は
+`docs/DAILY_FORECAST_REFACTOR.md` を参照する。旧 `forward_trial_forecast.run_forward` は退役済み。
 
-通常Runは原則これだけで開始する。
-不足・矛盾・異常がある場合のみ current_state.json / recent_sessions.json / run_checklist.json を読む。
+## 通常Runの考え方
+1. target sessionとcutoffを確認する。
+2. 実行する各modelの `required_inputs` を確認する。
+3. 必要inputだけ取得・validateする。
+4. primary routeが使えなければauthorized alternate routeを試す。
+5. 入力が揃ったmodel/tickerだけ実行する。
+6. `OFFICIAL_MODEL` はOfficial Forecastとして保存・Freezeする。
+7. `SHADOW_MODEL` は比較用に保存する。
+8. Outcome確定後に同じ評価規則でScoringする。
 
-## 条件付き参照
-- Provider異常 → config/fresh_feature_bridge.json
-- 履歴/Gap異常 → config/official_gap_policy.json と必要な該当レポート1件
-- Threshold異常 → config/trial_thresholds_candidate.json
-- Baseline異常 → config/trial_baselines_candidate.json
-- Engine異常 → config/minimal_trial_engine.json
-- 方法論変更/監査 → MASTER_PROMPT.md、analysis/、version_history
+日次の共有結果は `scripts.run_daily_forward.run_daily` が正式artifact保存後に
+`local_results/SESSION/official_forecast/` へ出力する。
+保存ルールと共有ファイルの意味は [LOCAL_RESULTS_POLICY.md](docs/LOCAL_RESULTS_POLICY.md)。
+低水準の `engine.parallel_runner.run_forward` を直接使う場合は、返却runを
+`engine.local_results.export_run(run, store=使用した正式store)` へ渡す。
+共有folderは入力やFreeze判定に使わない。
 
-## 省トークン規則
-- 5年Raw履歴をLLMへ渡さない。
-- 過去レポートを通常Runで一括読込しない。
-- recent_sessionsは直近31日だけ保持し、古い状態はarchiveへ。
-- 欠損検出・hash・Feature・Baseline・ScoringはLocal Code優先。
-- 異常がなければForecast LLMは最大1回。
-- 状態変更後はruntimeの内部3ファイルを更新し、Localで engine/refresh_runtime_snapshot.py を実行する。
-- runtime_snapshot.jsonは生成物。通常Runではこれを最優先する。
+## STOP / SKIP
+予測に関係しないログ・retry・monitor stateの変化では止めない。
 
-## Core6 Freshness観測 / 取得フォールバック
-- Core6のFreshness観測または「観測を実行」では、直前JPX営業日の必要入力を最初に確認する。
-- 既存の有効Session・PDF・hash検証済みParsed/Manifestがある場合は再取得しない。
-- Raw PDFが存在し `RAW_VALIDATED_METADATA_PENDING` の場合は再ダウンロードせず、既存PDFのprovenance/metadata検証と正規化を先に行う。
-- 本当に未取得で、JPX上で公開確認できるSessionだけ `config/jpx_daily_acquisition_config.json` の MISSING_ONLY 経路で補完してよい。
-- 通常取得経路は可視Google Chrome + Remote Desktop Commander。Historical Catch-upの2026-10-05〜07だけは `config/jpx_daily_acquisition_config.json#historical_direct` の限定例外を参照する。新adapterはfixture検証段階で実通信未実施。Fresh Close・Forecast・Outcome取得へ流用しない。CAPTCHA/403/429/security challengeは回避せず停止する。
-- Freshness観測は予測生成と分離する。08:45以降の観測でもFreezeを偽装・遡及せず、実時刻を保存する。
+- 入力不足 → 関係する `MODEL_SKIP` / `TARGET_SKIP`
+- Provider障害 → alternate routeを試し、全route失敗なら関係modelだけSKIP
+- Optional/未使用データ欠損 → LOG/WARNのみ
+- GLOBAL STOP → 時刻、未来情報混入、Forecast保存破損など全Forecastの信頼性が壊れる場合のみ
 
-現在の次作業詳細が必要な場合のみrun_checklist.jsonを読む。
+日次入口は `current_stops_v2.json`、retry ledger、monitor latest、release generation、
+monitor rebind、旧NOT_RUN ledgerを実行gateとして読まない。旧readerは過去証跡の検証用に残す。
+
+## Model roles
+- `OFFICIAL_MODEL`: その日の正式評価対象。実行不能ならOfficial ForecastはNOT_RUN。
+- `SHADOW_MODEL`: 比較・研究用。複数実行可能。Officialが止まっても独立して継続する。
+- SHADOWを結果を見て同日のOfficialへ昇格させない。
+- Model logicは改善可能。ただしmodel/version/commitを残す。
+
+## GitHub
+`main` が正式コードbranch。
+Codexは `dev/*` / `research/*` で自由にmodel追加・改善・検証してよい。
+**mainへのMergeはユーザーが行う。** 自動Mergeしない。
+
+## Timing
+内部記録はUTC、日本市場のcutoff判定はAsia/Tokyo。
+Official Forecastの現行cutoffは08:45 JST。cutoff後に過去Official Forecastをbackfillしない。
+
+## Data revision
+公式訂正が確認された場合は元データ・元Forecastを残し、訂正版による再計算を `CORRECTED_INPUT_RECALC` として別保存する。
+Forward成績は当時の `FORWARD_ORIGINAL` を維持する。
+
+## 省トークン / 省作業
+- Forecastに使わないhistoryやlogを通常Runで一括読込しない。
+- 既存valid artifactは再取得しない。
+- 無駄なSTOP/rebind/release wrapperを追加しない。
+- 新しい安全機構は「無いとForecastまたはForward評価が実際に壊れるか」で必要性を判断する。

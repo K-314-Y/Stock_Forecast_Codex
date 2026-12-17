@@ -1,0 +1,11 @@
+[Unit]
+Description=Record local aggregate shadow training readiness only (no training)
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/ドキュメント/13_株価予測
+ExecStart=%h/ドキュメント/13_株価予測/.venv/bin/python -B -m scripts.record_shadow_training_readiness
+UMask=0077
+TimeoutStartSec=70
+Restart=no
+NoNewPrivileges=true

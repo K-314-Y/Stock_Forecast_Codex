@@ -1,0 +1,10 @@
+# Default deny; only direct source/document files in the isolated experiment.
+*
+!/.gitignore
+!/v3_provisional/
+/v3_provisional/*
+!/v3_provisional/*.py
+!/v3_provisional/*.md
+!/v3_provisional/.gitignore
+# A directory must never be rescued by a source-looking name.
+/v3_provisional/*/

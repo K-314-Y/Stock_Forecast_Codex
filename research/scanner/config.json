@@ -1,0 +1,46 @@
+{
+  "version": "jp-scanner-research-v1",
+  "timezone": "Asia/Tokyo",
+  "feature_cutoff": "08:15:00",
+  "official_freeze_reference": "08:35:00",
+  "assumed_bar_available_time": "18:00:00",
+  "universe": {
+    "max_members": 500,
+    "minimum_price_jpy": 500,
+    "minimum_median_turnover_jpy": 500000000,
+    "turnover_window": 20,
+    "minimum_history_sessions": 66,
+    "ordinary_equity_only": true
+  },
+  "outcome": {
+    "primary": "INTRADAY_OPEN_TO_CLOSE",
+    "late_open_after": "09:30:00",
+    "large_gap_abs": 0.03,
+    "remaining_intraday_abs": 0.02,
+    "top_outcome_fraction": 0.05,
+    "extreme_close_change_abs": 0.3
+  },
+  "abnormal_move": {
+    "A_window": 20,
+    "robust_window": 60,
+    "excluded_recent_sessions": 5,
+    "C_quantile": 0.67,
+    "scale_floor": 0.001,
+    "range_scale_floor": 0.001,
+    "volume_floor": 1,
+    "large_move_threshold": 2.0,
+    "recent_jump_abs": 0.05
+  },
+  "baseline": {"random_seed": 1729},
+  "top_k": {"Top3": 3, "Top10": 10, "Top5pct": 0.05},
+  "statistics": {"bootstrap_seed": 2718, "block_sessions": 20, "bootstrap_replicates": 1000},
+  "direction": {
+    "enabled": true,
+    "flat_threshold": 0.005,
+    "minimum_training_labels": 60,
+    "minimum_conditional_labels": 30,
+    "laplace_alpha": 1,
+    "trend_binary_probability": 0.6
+  },
+  "evidence_gate": {"minimum_evaluation_days": 252, "minimum_median_eligible": 400}
+}

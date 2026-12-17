@@ -1,0 +1,23 @@
+{
+  "schema_version": "personal-shadow-profile-v2",
+  "profile_id": "example-multi-factor",
+  "prediction_weights": {
+    "technical": 20,
+    "news": 15,
+    "fundamental": 20,
+    "macro": 20,
+    "volume": 10,
+    "earnings": 15
+  },
+  "display_priorities": {
+    "news": 35,
+    "macro": 25,
+    "earnings": 40
+  },
+  "selection": {
+    "universe": "SCANNER500",
+    "horizon": "1D_INTRADAY",
+    "risk_tolerance": "HIGH"
+  },
+  "missing_policy": "HOLD_PERSONAL_PREDICTION"
+}

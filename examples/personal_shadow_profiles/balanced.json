@@ -1,0 +1,20 @@
+{
+  "schema_version": "personal-shadow-profile-v1",
+  "profile_id": "balanced",
+  "prediction_weights": {
+    "technical": 34,
+    "news": 33,
+    "fundamental": 33
+  },
+  "display_priorities": {
+    "technical": 40,
+    "news": 40,
+    "fundamental": 20
+  },
+  "selection": {
+    "universe": "CORE6",
+    "horizon": "1D_INTRADAY",
+    "risk_tolerance": "MEDIUM"
+  },
+  "missing_policy": "REPORT_UNAVAILABLE"
+}

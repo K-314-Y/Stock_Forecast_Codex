@@ -1,3 +1,7 @@
+# Current-policy note
+
+> `docs/OPERATING_POLICY.md` is the authoritative daily-operation policy. This MASTER_PROMPT is retained as broader research/methodology context. Where older STOP/retry/Primary terminology conflicts with the simplified operating policy, use `docs/OPERATING_POLICY.md`. Do not interpret legacy `Primary` wording as permission to auto-promote models or auto-merge to `main`.
+
 # Market Forecast, Validation & Learning System v1.2
 
 ## Minimal Mode参照（2026-09-15、設計のみ）

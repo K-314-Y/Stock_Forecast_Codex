@@ -168,6 +168,138 @@ def manifest_lock(path):
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
+def _retention_path(root, value):
+    path = Path(value)
+    if path.is_absolute():
+        path = path.relative_to(root)
+    return bounded(root, path)
+
+
+def _validated_retention_entry(root, session, bundle, now):
+    """Replay saved official evidence; claimed PASS strings alone never suffice."""
+    import tempfile
+    from engine import forward_artifacts as artifacts
+    from engine import minimal_trial as core
+    from providers.jp.jpx_manual import historical_direct as direct
+
+    policy, _ = direct._policy(root)
+    calendar = direct._historical_calendar(root, policy, session, now)
+    if (not isinstance(bundle, dict) or bundle.get('session') != session
+            or bundle.get('schema_version') != 'jpx-historical-result-v1'
+            or bundle.get('status') != 'VALIDATED_PENDING_EXPLICIT_REGISTRATION'
+            or bundle.get('official_status') != 'OFFICIAL_VALIDATED'
+            or bundle.get('state') not in ('PASS', 'WARN')
+            or bundle.get('acquisition_method') != direct.METHOD):
+        raise ValueError('RETENTION_BUNDLE_NOT_OFFICIAL_VALIDATED')
+    candidate = bundle['manifest_entry_candidate']
+    parsed_path = _retention_path(root, candidate['normalized_output_path'])
+    folder = parsed_path.parent
+    store = root / 'data/jpx_historical_direct'
+    if (parsed_path.name != 'parsed.json' or not folder.is_relative_to(store / session)
+            or candidate['session_date'] != session):
+        raise ValueError('RETENTION_BUNDLE_SESSION_OR_PATH_CONFLICT')
+    # Capture all retained discovery/redirect evidence before replay, including
+    # reused acquisition evidence from an earlier attempt of this session.
+    paths = [p for p in (store / session).rglob('*') if p.is_file()]
+    paths += [root / 'config/jpx_daily_acquisition_config.json', root / policy['calendar'],
+              root / 'config/normalized_market_schema.json']
+    hashes = {_retention_path(root, p): core.sha256(_retention_path(root, p)) for p in paths}
+    saved = direct._validated_saved(folder, session, calendar)
+    if saved != bundle:
+        raise ValueError('RETENTION_SAVED_BUNDLE_CONFLICT')
+    receipt = core.read_frozen(folder / 'acquisition.json')
+    raw = _retention_path(root, receipt['raw_path'])
+    layer_path = _retention_path(root, bundle['validation_reference']['path'])
+    if (receipt.get('schema_version') != 'jpx-historical-direct-v1'
+            or receipt.get('scope') != 'HISTORICAL_CATCH_UP_ONLY'
+            or layer_path != folder / 'validated_layer.json'
+            or core.sha256(layer_path) != bundle['validation_reference']['sha256']
+            or bundle['acquisition_sha256'] != core.sha256(folder / 'acquisition.json')
+            or candidate['sha256'] != core.sha256(raw)
+            or candidate['filename'] != raw.name
+            or candidate['acquisition_origin'] != direct.METHOD
+            or candidate['downloaded_at'] != receipt['completed_at']):
+        raise ValueError('RETENTION_ARTIFACT_HASH_OR_SOURCE_CONFLICT')
+    parsed, _ = artifacts.validate_jpx_entry(parsed_path, session, now, candidate, root=root)
+    if (Path(parsed['source_file']) != raw or parsed.get('acquisition_method') != direct.METHOD
+            or candidate['parsed_at'] != parsed['retrieved_at']
+            or not artifacts._stamp(candidate['downloaded_at']) <= artifacts._stamp(candidate['parsed_at'])):
+        raise ValueError('RETENTION_SOURCE_IDENTITY_CONFLICT')
+    with tempfile.TemporaryDirectory(prefix='jpx-retention-validation-') as temporary:
+        replay = direct.gap.stage_existing_pdf(parsed_path, dict(entries=[candidate]), calendar,
+            raw.parent, Path(temporary) / 'layer.json', allowed_sessions=[session])
+    if artifacts.strict_json(layer_path.read_bytes()) != replay:
+        raise ValueError('RETENTION_VALIDATION_IDENTITY_CONFLICT')
+    entry = dict(candidate, expected_session_date=session, retention_class='HISTORICAL_BACKFILL',
+        parser_validation_scope='DIRECT_STRUCTURED_JSON_SCHEMA_SESSION_CORE6_OHLC',
+        data_conflict=False, parser_error=False, scoring_discrepancy=False, user_keep=False,
+        trash_state='PRESENT', official_status='OFFICIAL_VALIDATED',
+        validation_reference=bundle['validation_reference'],
+        acquisition_evidence_reference=dict(path=str(folder / 'acquisition.json'),
+                                            sha256=bundle['acquisition_sha256']),
+        acquisition_result_reference=dict(path=str(folder / 'result.json'),
+                                         sha256=core.sha256(folder / 'result.json')))
+    return entry, hashes
+
+
+def register_validated_retention(root, session, bundle):
+    """Create-only registration of an acquire_one OFFICIAL_VALIDATED bundle.
+
+    Returns the persisted entry. Identical retries preserve all bytes and the
+    original registered_at; another identity for the session raises
+    RETENTION_CONFLICT. No network, runtime markers or Forward registration.
+    """
+    from engine import forward_artifacts as artifacts
+    from engine import forward_storage as storage
+    from engine import minimal_trial as core
+    from jsonschema import ValidationError
+
+    root = Path(root).resolve()
+    inbox = bounded(root, INBOX)
+    inbox.mkdir(parents=True, exist_ok=True)
+    manifest_path = bounded(root, INBOX / 'retention_manifest.json')
+    lock_path = bounded(root, INBOX / 'retention_manifest.lock')
+    # Acquisition takes this lock first too; cleanup shares the manifest lock.
+    with storage.locked(bounded(root, 'data/jpx_historical_direct')), manifest_lock(lock_path):
+        now = datetime.now(timezone.utc)
+        try:
+            bundle = artifacts.strict_json(core.canonical_bytes(bundle))
+            entry, hashes = _validated_retention_entry(root, session, bundle, now)
+        except (KeyError, TypeError, AttributeError, ValidationError) as error:
+            raise ValueError('RETENTION_BUNDLE_SCHEMA_INVALID') from error
+        before = manifest_path.read_bytes() if manifest_path.exists() else None
+        manifest = artifacts.strict_json(before) if before is not None else dict(schema_version='1.0', entries=[])
+        if (not isinstance(manifest, dict) or manifest.get('schema_version') != '1.0'
+                or not isinstance(manifest.get('entries'), list)
+                or any(not isinstance(e, dict) or not isinstance(e.get('session_date'), str)
+                       for e in manifest['entries'])):
+            raise ValueError('RETENTION_MANIFEST_SCHEMA_INVALID')
+        days = [e['session_date'] for e in manifest['entries']]
+        if (days != sorted(set(days))
+                or any(date.fromisoformat(day).isoformat() != day for day in days)):
+            raise ValueError('RETENTION_MANIFEST_SESSION_INVALID')
+        existing = next((e for e in manifest['entries'] if e['session_date'] == session), None)
+        if existing is not None and {k: v for k, v in existing.items() if k != 'registered_at'} != entry:
+            raise ValueError('RETENTION_CONFLICT:' + session)
+        if any(core.sha256(path) != digest for path, digest in hashes.items()):
+            raise ValueError('RETENTION_SOURCE_CHANGED_DURING_REGISTRATION')
+        if (manifest_path.read_bytes() if manifest_path.exists() else None) != before:
+            raise ValueError('RETENTION_MANIFEST_CHANGED_DURING_REGISTRATION')
+        if existing is not None:
+            # Also completes durability after a lost directory-fsync acknowledgement.
+            with manifest_path.open('rb') as stream:
+                os.fsync(stream.fileno())
+            storage.sync_dir(inbox)
+            return existing
+        entry['registered_at'] = now.isoformat()
+        manifest['entries'] = sorted([*manifest['entries'], entry], key=lambda e: e['session_date'])
+        # One complete file, no separately published latest pointer or checksum.
+        storage.replace_json(manifest_path, manifest)
+        if artifacts.strict_json(manifest_path.read_bytes()) != manifest:
+            raise ValueError('RETENTION_MANIFEST_READBACK_CONFLICT')
+        return entry
+
+
 def append_event(path, value):
     with path.open('a', encoding='utf-8') as h:
         h.write(json.dumps(value, ensure_ascii=False) + '\n')

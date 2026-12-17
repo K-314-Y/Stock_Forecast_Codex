@@ -15,12 +15,19 @@ from engine import minimal_trial as core
 from engine import one_session_dry_run as probe
 from providers.jp.jpx_manual import historical_direct as direct
 from providers.jp.jpx_manual import parser
+from providers.jp.jpx_manual import cleanup as retention
 
 PROJECT = Path(__file__).resolve().parents[1]
 SESSION = '2026-10-05'
 HREF = '/documents/published/stock-table-A17.pdf?download=1'
 PDF_URL = 'https://www.jpx.co.jp' + HREF
 NOW = datetime(2026, 10, 8, 5, 0, tzinfo=timezone.utc)
+
+
+class FixedDateTime(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return NOW.replace(tzinfo=None) if tz is None else NOW.astimezone(tz)
 
 
 def listing(session=SESSION, href=HREF, extra=''):
@@ -147,11 +154,11 @@ class RequestTests(unittest.TestCase):
             self.request(transport)
         self.assertEqual(len(transport.calls), 1)
 
-    def test_429_stops_after_one_request(self):
-        transport = MockTransport([response(status=429)])
-        with self.assertRaisesRegex(ValueError, 'RATE_LIMIT'):
+    def test_persistent_429_stops_after_one_retry(self):
+        transport = MockTransport([response(status=429, **{'Retry-After': '0'})] * 2)
+        with self.assertRaisesRegex(ValueError, 'HOST_PERSISTENT_429'):
             self.request(transport)
-        self.assertEqual(len(transport.calls), 1)
+        self.assertEqual(len(transport.calls), 2)
 
     def test_external_redirect_not_contacted(self):
         transport = MockTransport([response(status=302, Location='https://example.com/a.pdf')])
@@ -190,11 +197,11 @@ class RequestTests(unittest.TestCase):
             self.request(transport)
         self.assertEqual(len(transport.calls), 1)
 
-    def test_transport_timeout_no_retry(self):
-        transport = MockTransport([TimeoutError('timeout')])
-        with self.assertRaises(TimeoutError):
+    def test_transport_timeout_retry_max_two(self):
+        transport = MockTransport([TimeoutError('timeout')] * 3)
+        with self.assertRaisesRegex(ValueError, 'RETRY_EXHAUSTED'):
             self.request(transport)
-        self.assertEqual(len(transport.calls), 1)
+        self.assertEqual(len(transport.calls), 3)
 
     def test_redirect_challenge_body_stops(self):
         transport = MockTransport([response(body=b'<title>Security challenge</title>', status=302, Location='/other/')])
@@ -235,16 +242,17 @@ class AcquisitionTests(unittest.TestCase):
         (self.root / 'config/normalized_market_schema.json').write_bytes((PROJECT / 'config/normalized_market_schema.json').read_bytes())
         (self.root / 'analysis/calendar_validation_2026-09-12.json').write_bytes((PROJECT / 'analysis/calendar_validation_2026-09-12.json').read_bytes())
         self.manifest = self.root / 'data/outcome_input/manual_jpx/retention_manifest.json'
-        self.manifest.write_text('{"entries":[]}')
+        self.manifest.write_text('{"schema_version":"1.0","entries":[]}')
         self.addCleanup(patch.stopall)
         patch.object(direct, '_now', return_value=NOW).start()
+        patch.object(parser, 'datetime', FixedDateTime).start()
         patch.object(socket.socket, 'connect', side_effect=AssertionError('TEST_NETWORK_FORBIDDEN')).start()
 
     def save_policy(self):
         (self.root / 'config/jpx_daily_acquisition_config.json').write_text(json.dumps(self.policy))
 
     def valid_acquisition(self):
-        # Test-only policy permits an old local fixture; production is Oct5/6/7.
+        # Legacy target fields are irrelevant to validated historical admission.
         self.policy['historical_direct']['allowed_sessions'] = ['2026-09-15']
         self.policy['historical_direct']['forecast_target'] = '2026-09-18'
         self.save_policy()
@@ -310,8 +318,8 @@ class AcquisitionTests(unittest.TestCase):
         self.assertEqual(direct.acquire_one(self.root, SESSION, transport=transport)['status'], 'NOT_YET_AVAILABLE')
         self.assertEqual(transport.calls, [direct.LISTING])
 
-    def test_outside_allowlist_and_latest_fresh_session_rejected(self):
-        for session in ('2026-10-08', '2026-10-09', '2026-09-15'):
+    def test_future_and_unknown_calendar_session_rejected(self):
+        for session in ('2026-10-12', '2026-10-13', '2026-09-19'):
             with self.subTest(session=session), self.assertRaisesRegex(ValueError, 'NOT_APPROVED'):
                 direct.acquire_one(self.root, session, transport=MockTransport([]))
 
@@ -332,10 +340,10 @@ class AcquisitionTests(unittest.TestCase):
         transport = MockTransport([response(status=403)])
         with self.assertRaisesRegex(ValueError, 'HTTP_403'):
             direct.acquire_one(self.root, SESSION, transport=transport)
-        with self.assertRaisesRegex(ValueError, 'STOP_FOR_REVIEW'):
+        with self.assertRaisesRegex(ValueError, 'HARD_STOP_ACTIVE'):
             direct.acquire_one(self.root, '2026-10-06', transport=transport)
         self.assertEqual(len(transport.calls), 1)
-        self.assertEqual(probe.core.read_frozen(self.root / 'data/jpx_historical_direct/STOP.json')['reason'], 'HTTP_403')
+        self.assertEqual(probe.core.read_frozen(self.root / 'data/jpx_historical_direct/request_audit/STOP.json')['reason'], 'HTTP_403')
 
     def test_parser_wrong_session_keeps_raw_and_never_retries(self):
         transport = MockTransport([response(), response(self.pdf, url=PDF_URL, content_type='application/pdf')])
@@ -344,7 +352,7 @@ class AcquisitionTests(unittest.TestCase):
         folder = self.root / 'data/jpx_historical_direct' / SESSION
         self.assertEqual((folder / 'stq_20261005.pdf').read_bytes(), self.pdf)
         self.assertEqual(core.read_frozen(folder / 'acquisition.json')['acquisition_method'], direct.METHOD)
-        self.assertTrue((self.root / 'data/jpx_historical_direct/STOP.json').is_file())
+        self.assertTrue((self.root / 'data/jpx_historical_direct/request_audit/STOP.json').is_file())
         self.assertFalse((folder / 'result.json').exists())
 
     def test_real_parser_validation_direct_metadata_and_create_only_evidence(self):
@@ -365,6 +373,9 @@ class AcquisitionTests(unittest.TestCase):
         for item in [parsed, *parsed['records']]:
             self.assertEqual(item['acquisition_method'], direct.METHOD)
             self.assertIsNone(item['browser_actor'])
+            self.assertEqual(item['retrieved_at'], NOW.isoformat())
+        for record in parsed['records']:
+            self.assertEqual(record['normalized_observation']['retrieved_at'], NOW.isoformat())
         self.assertTrue(all(r['acquisition'] == direct.METHOD and r['provider'] == 'JPX_DAILY_REPORT' for r in parsed['records']))
         self.assertEqual(parsed['core6_extraction'], '6/6')
         self.assertEqual(parsed['normalized_schema_validation'], 'PASS')
@@ -373,11 +384,12 @@ class AcquisitionTests(unittest.TestCase):
         before = {p.name:p.read_bytes() for p in folder.iterdir()}
         with self.assertRaises(FileExistsError):
             probe._seal(folder / 'acquisition.json', {'overwrite': True})
-        with self.assertRaises(FileExistsError):
-            direct.acquire_one(self.root, '2026-09-15', transport=MockTransport([]))
+        self.assertEqual(direct.acquire_one(self.root, '2026-09-15', transport=MockTransport([]))['status'], 'SKIP_EXISTING_LOCAL')
         self.assertEqual({p.name:p.read_bytes() for p in folder.iterdir()}, before)
-        # Existing Manifest/Raw/Parsed validation can read the candidate after explicit registration.
-        self.manifest.write_text(json.dumps(dict(entries=[result['manifest_entry_candidate']])))
+        # The formal writer accepts a real parser's bundle without hand-editing Manifest.
+        self.assertEqual(result['official_status'], 'OFFICIAL_VALIDATED')
+        registered = retention.register_validated_retention(self.root, '2026-09-15', result)
+        self.assertEqual(registered['normalized_output_sha256'], core.sha256(folder / 'parsed.json'))
         with patch.object(core, 'ROOT', self.root):
             validated, provenance = probe._validated_jpx(folder / 'parsed.json', '2026-09-15', direct._now().replace(hour=23))
         self.assertEqual(validated['core6_extraction'], '6/6')
@@ -386,6 +398,73 @@ class AcquisitionTests(unittest.TestCase):
     def test_direct_cannot_claim_browser_actor(self):
         with self.assertRaisesRegex(ValueError, 'BROWSER_ACTOR_CONFLICT'):
             parser.parse(Path('/unused.pdf'), SESSION, direct.METHOD, 'GOOGLE_CHROME_VISIBLE_RDC')
+
+    def test_soft_resume_revalidates_real_parser_without_download(self):
+        # Exercise a real metadata failure and its actual validator, rather than
+        # making the validator throw or deriving PASS from a claimed string.
+        fix = self.root / 'config/test_manifest_metadata.json'
+        fix.write_text('{"parser_status":"FAIL"}')
+        old_fix_hash = core.sha256(fix)
+        validator = direct.gap.stage_existing_pdf
+        def metadata_adapter(parsed, manifest, *args, **kwargs):
+            entries = [dict(entry, parser_status=json.loads(fix.read_bytes())['parser_status'])
+                       for entry in manifest['entries']]
+            return validator(parsed, dict(entries=entries), *args, **kwargs)
+        adapter = patch.object(direct.gap, 'stage_existing_pdf', side_effect=metadata_adapter)
+        adapter.start()
+        self.addCleanup(adapter.stop)
+        with self.assertRaisesRegex(ValueError, 'MANIFEST_NOT_VALIDATED'):
+            self.valid_acquisition()
+        store = self.root / 'data/jpx_historical_direct'
+        item = direct.lifecycle.AcquisitionRequests(store).index['active'][0]
+        old_stop = Path(item['reference']['path']).read_bytes()
+        fix.write_text('{"parser_status":"PASS"}')
+        self.assertNotEqual(core.sha256(fix), old_fix_hash)
+        fixes = [direct.lifecycle.reference(fix)]
+        calendar = json.loads((self.root / 'analysis/calendar_validation_2026-09-12.json').read_bytes())
+        receipt, raw = direct._verified_acquisition(store / '2026-09-15', '2026-09-15')
+        checks = {}
+        for check in ('fixture', 'regression'):
+            folder = self.root / check
+            folder.mkdir()
+            entry = direct._candidate(folder, receipt, raw, '2026-09-15', calendar)
+            parsed = core.read_frozen(folder / 'parsed.json')
+            layer = json.loads((folder / 'validated_layer.json').read_bytes())
+            self.assertEqual(layer['core6_count'], 6)
+            self.assertEqual(parsed['normalized_schema_validation'], 'PASS')
+            self.assertEqual(entry['sha256'], core.sha256(raw))
+            checks[check] = parsed['normalized_schema_validation']
+        report = self.root / 'regression.json'
+        probe._seal(report, dict(status=parsed['normalized_schema_validation'], checks=checks, fix_refs=fixes,
+                               validation_outputs=[direct.lifecycle.reference(self.root / check / 'parsed.json')
+                                                   for check in checks]))
+        resolution = self.root / 'resolution.json'
+        probe._seal(resolution, dict(stop_reference=item['reference'], scope='session', target='2026-09-15',
+            root_cause='Local manifest validation bug fixed', scope_isolation='PASS', fix_refs=fixes,
+            validation_refs=[direct.lifecycle.reference(report)], evidence_refs=item['record']['evidence_refs']))
+        transport = MockTransport([])
+        result = direct.acquire_one(self.root, '2026-09-15', transport=transport, resolution=resolution)
+        self.assertEqual(result['state'], 'PASS')
+        self.assertEqual(result['aggregate']['validated_tickers'], 6)
+        self.assertFalse(transport.calls)
+        self.assertEqual(direct.lifecycle.read_reference(result['resumed_reference'])['state'], 'RESUMED')
+        self.assertEqual(Path(item['reference']['path']).read_bytes(), old_stop)
+        self.assertEqual(direct.lifecycle.AcquisitionRequests(store).index['resumed'][0]['resume_event_reference'], result['resumed_reference'])
+
+    def test_real_pdf_parser_octet_stream_warns_after_full_validation(self):
+        self.policy['historical_direct']['allowed_sessions'] = ['2026-09-15']
+        self.policy['historical_direct']['forecast_target'] = '2026-09-18'
+        self.save_policy()
+        transport = MockTransport([response(listing('2026-09-15')),
+                                   response(self.pdf, url=PDF_URL, content_type='binary/octet-stream')])
+        result = direct.acquire_one(self.root, '2026-09-15', transport=transport)
+        self.assertEqual(result['state'], 'WARN')
+        self.assertEqual(result['aggregate']['validated_tickers'], 6)
+        entry = result['manifest_entry_candidate']
+        self.assertEqual(entry['source_metadata']['content_type'], 'binary/octet-stream')
+        self.assertEqual(core.read_frozen(Path(entry['normalized_output_path']))['normalized_schema_validation'], 'PASS')
+        self.assertEqual(direct.acquire_one(self.root, '2026-09-15', transport=transport)['local_validation'], 'PASS')
+        self.assertEqual(len(transport.calls), 2)
 
 
 if __name__ == '__main__':

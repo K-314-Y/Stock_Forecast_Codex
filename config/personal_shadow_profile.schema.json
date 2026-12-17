@@ -1,0 +1,112 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Personal Shadow profile v1 (configuration only)",
+  "description": "Each weight triple must sum to 100; enforced by the CLI. No forecasts.",
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "const": "personal-shadow-profile-v1",
+      "type": "string"
+    },
+    "profile_id": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)*(?![\\s\\S])"
+    },
+    "prediction_weights": {
+      "type": "object",
+      "properties": {
+        "technical": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "news": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "fundamental": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100
+        }
+      },
+      "required": [
+        "technical",
+        "news",
+        "fundamental"
+      ],
+      "additionalProperties": false
+    },
+    "display_priorities": {
+      "type": "object",
+      "properties": {
+        "technical": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "news": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "fundamental": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100
+        }
+      },
+      "required": [
+        "technical",
+        "news",
+        "fundamental"
+      ],
+      "additionalProperties": false
+    },
+    "selection": {
+      "type": "object",
+      "properties": {
+        "universe": {
+          "enum": [
+            "CORE6",
+            "SCANNER500"
+          ]
+        },
+        "horizon": {
+          "enum": [
+            "1D_INTRADAY"
+          ]
+        },
+        "risk_tolerance": {
+          "enum": [
+            "LOW",
+            "MEDIUM",
+            "HIGH"
+          ]
+        }
+      },
+      "required": [
+        "universe",
+        "horizon",
+        "risk_tolerance"
+      ],
+      "additionalProperties": false
+    },
+    "missing_policy": {
+      "enum": [
+        "REPORT_UNAVAILABLE",
+        "HOLD_PERSONAL_PREDICTION"
+      ]
+    }
+  },
+  "required": [
+    "schema_version",
+    "profile_id",
+    "prediction_weights",
+    "display_priorities",
+    "selection",
+    "missing_policy"
+  ],
+  "additionalProperties": false
+}

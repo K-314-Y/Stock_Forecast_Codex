@@ -1,0 +1,20 @@
+{
+  "schema_version": "personal-shadow-profile-v1",
+  "profile_id": "chart-focus",
+  "prediction_weights": {
+    "technical": 80,
+    "news": 10,
+    "fundamental": 10
+  },
+  "display_priorities": {
+    "technical": 70,
+    "news": 20,
+    "fundamental": 10
+  },
+  "selection": {
+    "universe": "CORE6",
+    "horizon": "1D_INTRADAY",
+    "risk_tolerance": "MEDIUM"
+  },
+  "missing_policy": "REPORT_UNAVAILABLE"
+}
