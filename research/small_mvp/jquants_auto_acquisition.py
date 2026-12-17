@@ -17,6 +17,7 @@ from research.scanner.jquants_v2_connection import ApiError, DailyConnection, lo
 from . import jquants_history_collector as collector
 from .data import TICKER, iso_date, timestamp
 from .history_readiness_audit import _directory, _read
+from .jquants_auto_calendar import CalendarError, fetch_calendar
 
 CALENDAR_SOURCE = 'https://jpx-jquants.com/ja/spec/mkt-cal'
 PREFIX = 'jquants_history_'
@@ -169,36 +170,46 @@ def locked_base(execute):
 
 
 def run(config, calendar, *, execute=False, now=None):
-    now = now or datetime.now(collector.JST)
+    clock = (lambda: datetime.now(collector.JST)) if now is None else (lambda: now)
+    now = clock()
     result = dict(planned_chunks=0, selected_chunks=0, saved_chunks=0, saved_rows=0)
     try:
         codes, start, end, rpm, maximum = configuration(config, now.astimezone(collector.JST).date())
         if execute and not all(config.get(key) is True for key in
                                ('usage_rights_confirmed', 'direct_api_approved', 'exclusive_schedule_confirmed')):
             raise AcquisitionError('EXECUTION_APPROVAL_REQUIRED')
-        days = calendar_days(calendar, start, end, now)
-        sessions = [label for label, opened in days.items()
-                    if opened and start.isoformat() <= label <= end.isoformat()]
+        if start > end:
+            return dict(status='NO_OP', **result)
+        if calendar is None and not execute:
+            raise AcquisitionError('CALENDAR_REQUIRED_FOR_DRY_RUN')
+        client = None
+
+        def connection():
+            nonlocal client
+            if client is None:
+                client = DailyConnection(load_env(), rpm=rpm, max_attempts=1)
+            return client
+
         with locked_base(execute) as directory:
-            coverage = defaultdict(set)
             if directory is not None:
                 fcntl.flock(directory, fcntl.LOCK_SH | fcntl.LOCK_NB)
-                try:
+            try:
+                # Validate saved sources before any network request.
+                coverage = stored_coverage({}) if directory is not None else defaultdict(set)
+                if calendar is None:
+                    calendar = fetch_calendar(connection(), start, end, now, clock=clock)
+                days = calendar_days(calendar, start, end, clock())
+                sessions = [label for label, opened in days.items()
+                            if opened and start.isoformat() <= label <= end.isoformat()]
+                if directory is not None:
                     coverage = stored_coverage(days)
-                finally:
+            finally:
+                if directory is not None:
                     fcntl.flock(directory, fcntl.LOCK_UN)
             chunks = list(missing_chunks(codes, sessions, coverage))
             result.update(planned_chunks=len(chunks), selected_chunks=min(maximum, len(chunks)))
             if not chunks or not execute:
                 return dict(status='NO_OP' if not chunks else 'DRY_RUN', **result)
-
-            client = None
-
-            def connection():
-                nonlocal client
-                if client is None:
-                    client = DailyConnection(load_env(), rpm=rpm, max_attempts=1)
-                return client
 
             for code, dates in chunks[:maximum]:
                 first, last = dates[0], dates[-1]
@@ -215,6 +226,8 @@ def run(config, calendar, *, execute=False, now=None):
             return dict(status='COMPLETE', **result)
     except AcquisitionError as error:
         reason = str(error)
+    except CalendarError:
+        reason = 'INVALID_API_CALENDAR'
     except BlockingIOError:
         reason = 'LOCK_BUSY'
     except ApiError as error:
@@ -228,12 +241,13 @@ def run(config, calendar, *, execute=False, now=None):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', required=True, type=Path)
-    parser.add_argument('--calendar', required=True, type=Path)
+    parser.add_argument('--calendar', type=Path, help='verified local calendar; omit for approved API execution')
     parser.add_argument('--execute', action='store_true')
     args = parser.parse_args(argv)
     try:
-        config, calendar = [_read(path.absolute().parent, path.absolute())[0]
-                            for path in (args.config, args.calendar)]
+        config = _read(args.config.absolute().parent, args.config.absolute())[0]
+        calendar = (_read(args.calendar.absolute().parent, args.calendar.absolute())[0]
+                    if args.calendar is not None else None)
         result = run(config, calendar, execute=args.execute)
     except Exception:
         result = dict(status='ERROR', reason='INPUT_READ_FAILED')

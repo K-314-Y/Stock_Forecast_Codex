@@ -29,3 +29,13 @@ python3 -B -m research.small_mvp.jquants_auto_acquisition --config /path/to/conf
 手動collectorの名前では `pending_` に英小文字・数字・アンダースコアが8文字続く形式を一時保存用に予約する。保存済み区間と公式営業日の照合は、入力カレンダーと重なる日付で行う。
 
 user systemdテンプレートは毎日07:30 JSTのdry-run用。テンプレートの専用worktreeパス、Python、入力ファイルパスを環境に合わせる。配備・有効化は運用承認後に別途行う。
+
+### 公式カレンダーの自動取得
+
+直接API経路の承認、利用権、既存タスクとの排他を確認し設定の3条件を明示的に有効化した場合に限り、以下の実行では公式カレンダーを先に取得し、同一APIクライアントで不足株価を取得する。
+
+```sh
+python3 -B -m research.small_mvp.jquants_auto_acquisition --config /path/to/config.json --execute
+```
+
+カレンダー欠損・異常・HTTP失敗時には日足を取得しない。dry-runは従来のローカルカレンダー入力が必須で通信しない。カレンダー応答の取得時刻とSHA-256は実行中に検査するが、現段階では永続保存しない。公式の公表時刻や学習資格は推定しない。既存のMCP限定運用を自動変更するものではない。

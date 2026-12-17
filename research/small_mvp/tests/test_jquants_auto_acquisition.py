@@ -193,3 +193,70 @@ class AutoAcquisitionTests(unittest.TestCase):
             self.config[flag] = True
         self.assertFalse(self.base.exists())
         self.load.assert_not_called()
+
+    def test_automatic_calendar_shared_connection_and_no_duplicate_bars(self):
+        from research.small_mvp.jquants_auto_calendar import CALENDAR_ENDPOINT
+        from research.scanner.jquants_v2_connection import ENDPOINT
+        from unittest.mock import Mock
+        receipt = {'retrieved_at': '2024-01-08T12:00:00+09:00',
+                   'response_body_sha256': 'a' * 64, 'response_body_bytes': 100}
+        client = Mock()
+        client._page.side_effect = [({'data': self.calendar['days'][:2], 'pagination_key': 'next'}, receipt),
+                                    ({'data': self.calendar['days'][2:]}, receipt),
+                                    (page(CODE, FIRST, THIRD), receipt)]
+        self.connection.return_value = client
+        result = auto.run(self.config, None, execute=True)
+        self.assertEqual((result['status'], result['saved_rows']), ('COMPLETE', 2))
+        self.connection.assert_called_once_with('synthetic', rpm=4, max_attempts=1)
+        calls = client._page.call_args_list
+        self.assertEqual([c.kwargs.get('endpoint', ENDPOINT) for c in calls],
+                         [CALENDAR_ENDPOINT, CALENDAR_ENDPOINT, ENDPOINT])
+        self.assertEqual(calls[1].args[0]['pagination_key'], 'next')
+        self.assertEqual(calls[2].args[0], {'code': CODE, 'from': FIRST, 'to': THIRD})
+        original = self.originals()
+        client._page.reset_mock()
+        client._page.side_effect = [({'data': self.calendar['days']}, receipt)]
+        self.assertEqual(auto.run(self.config, None, execute=True)['status'], 'NO_OP')
+        client._page.assert_called_once()
+        self.assertEqual(self.originals(), original)
+
+    def test_automatic_calendar_guard_and_failure_no_bars(self):
+        from unittest.mock import Mock
+        self.assertEqual(auto.run(self.config, None)['reason'], 'CALENDAR_REQUIRED_FOR_DRY_RUN')
+        for key in ('usage_rights_confirmed', 'direct_api_approved', 'exclusive_schedule_confirmed'):
+            for value in (False, None, 'true', 1):
+                self.config[key] = value
+                self.assertEqual(auto.run(self.config, None, execute=True)['reason'],
+                                 'EXECUTION_APPROVAL_REQUIRED')
+            self.config[key] = True
+        self.load.assert_not_called()
+        self.connection.assert_not_called()
+        receipt = {'retrieved_at': '2024-01-08T12:00:00+09:00',
+                   'response_body_sha256': 'a' * 64, 'response_body_bytes': 100}
+        for payload in ({'data': self.calendar['days'][:-1]}, {'data': []}):
+            client = Mock()
+            client._page.return_value = (payload, receipt)
+            self.connection.return_value = client
+            result = auto.run(self.config, None, execute=True)
+            self.assertEqual(result['reason'], 'INVALID_API_CALENDAR')
+            self.assertEqual(result['saved_rows'], 0)
+            client._page.assert_called_once()
+        client = Mock()
+        client._page.side_effect = [({'data': self.calendar['days'][:1], 'pagination_key': 'next'}, receipt),
+                                    auto.ApiError(429)]
+        self.connection.return_value = client
+        result = auto.run(self.config, None, execute=True)
+        self.assertEqual((result['reason'], result['saved_rows']), ('HTTP_429', 0))
+        self.assertEqual(client._page.call_count, 2)
+        self.assertFalse(self.originals())
+
+    def test_automatic_calendar_collector_busy_no_connection(self):
+        self.base.mkdir(mode=0o700)
+        fd = os.open(self.base, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertEqual(auto.run(self.config, None, execute=True)['reason'], 'LOCK_BUSY')
+        finally:
+            os.close(fd)
+        self.load.assert_not_called()
+        self.connection.assert_not_called()
