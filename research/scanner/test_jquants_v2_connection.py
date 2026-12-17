@@ -79,6 +79,25 @@ class ConnectionTests(unittest.TestCase):
         self.assertNotIn(KEY, json.dumps(result))
         self.assertNotIn('next+/=& key', json.dumps(result))
 
+    def test_calendar_and_daily_share_http_rate_gate(self):
+        calendar = {"data": [{"Date": DAY, "HolDiv": "1"}]}
+        self.opener.open.side_effect = [response(calendar), response({"data": [bar()]})]
+        payload, receipt = self.client._page({"from": DAY, "to": DAY},
+                                             endpoint=connection.CALENDAR_ENDPOINT)
+        self.assertEqual(payload, calendar)
+        self.assertEqual(receipt["response_body_sha256"],
+                         hashlib.sha256(json.dumps(calendar).encode()).hexdigest())
+        self.client._page({"date": DAY})
+        requests = [c.args[0] for c in self.opener.open.call_args_list]
+        self.assertEqual([urllib.parse.urlsplit(r.full_url).path for r in requests],
+                         ["/v2/markets/calendar", "/v2/equities/bars/daily"])
+        self.assertEqual([r.get_header("X-api-key") for r in requests], [KEY, KEY])
+        self.assertEqual(self.sleeps, [12.])
+        self.assertEqual(self.client.request_count, 2)
+        with self.assertRaisesRegex(connection.ConnectionFailure, "ENDPOINT_NOT_ALLOWED"):
+            self.client._page({}, endpoint=connection.CALENDAR_ENDPOINT + "/other")
+        self.assertEqual(self.opener.open.call_count, 2)
+
     def test_429_retries_without_changing_query_and_closes_error(self):
         error = http_error(429, '15')
         self.opener.open.side_effect = [error, response(dict(data=[bar()]))]

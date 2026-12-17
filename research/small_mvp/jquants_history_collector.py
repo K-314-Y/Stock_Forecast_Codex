@@ -20,6 +20,17 @@ BASE = Path(__file__).resolve().parent / 'local_results'
 ENDPOINT = 'https://api.jquants.com/v2/equities/bars/daily'
 FIELDS = ('Code', 'Date', 'O', 'H', 'L', 'C', 'Vo', 'AdjFactor', 'ExRT')
 MAX_PAGES = 100
+JST = timezone(timedelta(hours=9))
+PENDING_NAME = re.compile(r'pending_[a-z0-9_]{8}')
+SNAPSHOT_POLICY = dict(
+    status='COMPLETE', rights_verified=False, pit_verified=False,
+    forward_eligible=False, live_forward_eligible=False,
+    source_api=ENDPOINT, source_spec='https://jpx-jquants.com/ja/spec/eq-bars-daily',
+    usage='USER_PERSONAL_PRIVATE_ONLY; NO_ACADEMIC_THIRD_PARTY_COMMERCIAL',
+    code_usage='OWN_RESEARCH_MATERIAL_ONLY',
+    deletion_obligation='DELETE_RESEARCH_DATA_ON_CONTRACT_TERMINATION',
+    qualification='PENDING_SEPARATE_REVIEW', available_at=None,
+)
 
 
 class CollectionError(ValueError):
@@ -33,13 +44,26 @@ def validate(codes, start, end, sessions, rpm=4):
     iso_date(start)
     iso_date(end)
     if (start > end or (date.fromisoformat(end) - date.fromisoformat(start)).days > 730
-            or date.fromisoformat(end) > date.today() - timedelta(days=84)):
+            or date.fromisoformat(end) > datetime.now(JST).date() - timedelta(days=84)):
         raise CollectionError('INVALID_OR_NOT_DELAYED_PERIOD')
     if type(rpm) is not int or not 1 <= rpm <= 4:
         raise CollectionError('RPM_MUST_BE_1_TO_4')
     if (not sessions or len(sessions) > 731 or sessions != sorted(set(sessions))
             or any(not start <= iso_date(s) <= end for s in sessions)):
         raise CollectionError('EXPLICIT_SESSIONS_REQUIRED')
+
+
+def source_receipt(source):
+    digest = source.get('response_body_sha256')
+    retrieved = source.get('retrieved_at')
+    if not isinstance(digest, str) or not re.fullmatch('[0-9a-f]{64}', digest):
+        raise CollectionError('SOURCE_HASH_REQUIRED')
+    try:
+        if datetime.fromisoformat(retrieved).utcoffset() is None:
+            raise ValueError
+    except (TypeError, ValueError):
+        raise CollectionError('ACQUISITION_TIME_REQUIRED') from None
+    return {'response_body_sha256': digest, 'retrieved_at': retrieved}
 
 
 def fetch_code(client, code, start, end, sessions):
@@ -75,17 +99,7 @@ def fetch_code(client, code, start, end, sessions):
                                             or len(str(row['ExRT'])) > 64):
                 raise CollectionError('INVALID_EXRT_REPRESENTATION')
             rows.append({f: row[f] for f in FIELDS})
-        digest = source.get('response_body_sha256')
-        retrieved = source.get('retrieved_at')
-        if not isinstance(digest, str) or not re.fullmatch('[0-9a-f]{64}', digest):
-            raise CollectionError('SOURCE_HASH_REQUIRED')
-        try:
-            timestamp = datetime.fromisoformat(retrieved)
-            if timestamp.utcoffset() is None:
-                raise ValueError
-        except (TypeError, ValueError):
-            raise CollectionError('ACQUISITION_TIME_REQUIRED') from None
-        sources.append({'response_body_sha256': digest, 'retrieved_at': retrieved})
+        sources.append(source_receipt(source))
         key = payload.get('pagination_key')
         if key in (None, ''):
             break
@@ -114,10 +128,11 @@ def _ignored(path):
                           cwd=BASE.parent, capture_output=True).returncode == 0
 
 
-def collect(name, codes, start, end, sessions, *, rpm=4, client_factory=None):
+def collect(name, codes, start, end, sessions, *, rpm=4, client_factory=None,
+            before_fetch=None):
     """Explicit execution boundary. No model run or forward call exists here."""
     validate(codes, start, end, sessions, rpm)
-    if not re.fullmatch('[A-Za-z0-9][A-Za-z0-9_-]{0,63}', name):
+    if not re.fullmatch('[A-Za-z0-9][A-Za-z0-9_-]{0,63}', name) or PENDING_NAME.fullmatch(name):
         raise CollectionError('INVALID_NAME')
     target = BASE / ('jquants_history_' + name)
     if BASE.resolve() != BASE or not _ignored(target):
@@ -131,6 +146,8 @@ def collect(name, codes, start, end, sessions, *, rpm=4, client_factory=None):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if target.exists() or target.is_symlink():
             raise CollectionError('OUTPUT_ALREADY_EXISTS')
+        if before_fetch is not None:
+            before_fetch()
         # Credentials only after confinement, lock, and collision checks.
         if client_factory is None:
             from research.scanner.jquants_v2_connection import DailyConnection, load_env
@@ -140,14 +157,7 @@ def collect(name, codes, start, end, sessions, *, rpm=4, client_factory=None):
         # Entire run validated in memory before publishing any output.
         acquired = [(code, *fetch_code(client, code, start, end, sessions)) for code in codes]
         stage = Path(tempfile.mkdtemp(prefix='jquants_history_pending_', dir=BASE))
-        metadata = dict(status='COMPLETE', rights_verified=False, pit_verified=False,
-                        forward_eligible=False, live_forward_eligible=False,
-                        source_api=ENDPOINT, source_spec='https://jpx-jquants.com/ja/spec/eq-bars-daily',
-                        retrieved_at=datetime.now(timezone.utc).isoformat(),
-                        usage='USER_PERSONAL_PRIVATE_ONLY; NO_ACADEMIC_THIRD_PARTY_COMMERCIAL',
-                        code_usage='OWN_RESEARCH_MATERIAL_ONLY',
-                        deletion_obligation='DELETE_RESEARCH_DATA_ON_CONTRACT_TERMINATION',
-                        qualification='PENDING_SEPARATE_REVIEW', available_at=None,
+        metadata = dict(SNAPSHOT_POLICY, retrieved_at=datetime.now(timezone.utc).isoformat(),
                         start=start, end=end, expected_sessions=sessions, files={}, sources={})
         factor_events = exrt_null = factor_unknown = 0
         for code, rows, sources in acquired:
@@ -197,7 +207,8 @@ def main(argv=None):
     try:
         codes, sessions = args.codes.split(','), args.sessions.split(',')
         validate(codes, args.start, args.end, sessions, args.rpm)
-        if not re.fullmatch('[A-Za-z0-9][A-Za-z0-9_-]{0,63}', args.name):
+        if (not re.fullmatch('[A-Za-z0-9][A-Za-z0-9_-]{0,63}', args.name)
+                or PENDING_NAME.fullmatch(args.name)):
             raise CollectionError('INVALID_NAME')
         result = (collect(args.name, codes, args.start, args.end, sessions, rpm=args.rpm)
                   if args.execute else dict(code_count=len(codes), start=args.start,
