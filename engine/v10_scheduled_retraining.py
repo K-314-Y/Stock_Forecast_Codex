@@ -7,6 +7,7 @@ promotion gates. Real/production data is explicitly rejected (fail-closed).
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import csv
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
@@ -1192,8 +1193,11 @@ def _ensure_sentinel_under_lock(output_dir: Path) -> None:
             "created_at_utc": _utc_now_iso(),
         }
         _atomic_write_bytes(output_dir / SENTINEL_FILENAME, _canonical_json_bytes(sentinel_obj))
-    (output_dir / RUNS_DIRNAME).mkdir(exist_ok=True)
-    (output_dir / STAGING_DIRNAME).mkdir(exist_ok=True)
+    for name in (RUNS_DIRNAME, STAGING_DIRNAME):
+        directory = output_dir / name
+        if directory.is_symlink():
+            raise IntegrityError("Unsafe scheduler directory")
+        directory.mkdir(mode=0o700, exist_ok=True)
 
 
 class _OutputDirLock:
@@ -1215,8 +1219,12 @@ class _OutputDirLock:
                     f"Exclusive lock already held on output directory: {self.output_dir}"
                 ) from exc
             raise
+        try:
+            _ensure_sentinel_under_lock(self.output_dir)
+        except BaseException:
+            os.close(fd)
+            raise
         self.fd = fd
-        _ensure_sentinel_under_lock(self.output_dir)
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
@@ -1252,7 +1260,7 @@ def _apply_commit_to_ledger(ledger: dict[str, Any], committed: dict[str, Any]) -
 
 def _verify_committed_run_dir(run_dir: Path) -> dict[str, Any]:
     committed_path = run_dir / COMMITTED_FILENAME
-    if not committed_path.is_file():
+    if run_dir.is_symlink() or committed_path.is_symlink() or not committed_path.is_file():
         raise IntegrityError(f"Committed marker missing in run directory: {run_dir.name}")
     try:
         committed = json.loads(committed_path.read_text(encoding="utf-8"))
@@ -1265,12 +1273,26 @@ def _verify_committed_run_dir(run_dir: Path) -> dict[str, Any]:
         raise IntegrityError(f"Missing file_checksums in {run_dir.name}/{COMMITTED_FILENAME}.")
     for rel_name, expected_hash in checksums.items():
         file_path = run_dir / rel_name
-        if not file_path.is_file():
+        if file_path.is_symlink() or not file_path.is_file():
             raise IntegrityError(f"Committed file missing: {run_dir.name}/{rel_name}")
         actual_hash = _sha256_file(file_path)
         if not hmac.compare_digest(actual_hash, str(expected_hash)):
             raise IntegrityError(f"Committed file checksum mismatch: {run_dir.name}/{rel_name}")
     return committed
+
+
+def _candidate_result(root: Path, version: str, entry: dict[str, Any]) -> dict[str, Any]:
+    path = root / ("tpe-" + version) / "result.json"
+    if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
+        raise IntegrityError("Missing or unsafe candidate result")
+    payload = path.read_bytes()
+    if _sha256_bytes(payload) != entry.get("result_sha256"):
+        raise IntegrityError("Inconsistent candidate result hash")
+    result = json.loads(payload)
+    if (result["version"] != version or result["decision"] != entry["decision"]
+            or result["dataset_fingerprint"] != entry["dataset_fingerprint"]):
+        raise IntegrityError("Inconsistent candidate result or ledger")
+    return result
 
 
 def _recover_under_lock(output_dir: Path) -> tuple[dict[str, Any], list[str]]:
@@ -1318,6 +1340,14 @@ def _recover_under_lock(output_dir: Path) -> tuple[dict[str, Any], list[str]]:
     recovered_versions: list[str] = []
     for committed in committed_runs:
         ver = committed["version"]
+        if committed.get("candidate_tpe") is True and committed["status"] == "COMPLETED":
+            entry = ledger["versions"].get(ver, {})
+            pending = ledger.get("pending_tpe") or {}
+            if pending.get("version") != ver:
+                _candidate_result(output_dir, ver, entry)
+                if ((ledger.get("viewed_max_prediction_date") or "")
+                        < committed["new_viewed_max_prediction_date"]):
+                    raise IntegrityError("Missing or inconsistent candidate result or ledger")
         if ver not in ledger["versions"]:
             _apply_commit_to_ledger(ledger, committed)
             recovered_versions.append(ver)
@@ -1400,7 +1430,7 @@ def _publish_run_atomically(
 ) -> None:
     staging_root = output_dir / STAGING_DIRNAME
     staging_dir = staging_root / f"{version}.{os.getpid()}.{uuid.uuid4().hex[:8]}"
-    staging_dir.mkdir(parents=True, exist_ok=False)
+    staging_dir.mkdir(mode=0o700, parents=True, exist_ok=False)
 
     file_checksums: dict[str, str] = {}
     for rel_name, payload in sorted(files_to_write.items()):
@@ -1440,6 +1470,7 @@ def run_scheduled_retraining(
     runtime_synthetic_only: bool,
     read_bytes_fn: Callable[[Path], bytes] | None = None,
     fail_point: str | None = None,
+    candidate_tpe: bool = False,
 ) -> dict[str, Any]:
     config, config_hash = validate_and_load_config(
         config_path,
@@ -1452,7 +1483,11 @@ def run_scheduled_retraining(
     retry_counter = [0]
     git_commit = _resolve_git_commit(Path(__file__))
 
-    with _OutputDirLock(output_dir):
+    if candidate_tpe:
+        from engine import v10_scheduled_tpe as pipeline
+        pipeline.validate_paths(manifest_path, output_dir)
+
+    with _OutputDirLock(output_dir), ExitStack() as stack:
         ledger, recovered_versions = _recover_under_lock(output_dir)
         dataset = load_and_validate_dataset(
             manifest_path,
@@ -1462,10 +1497,24 @@ def run_scheduled_retraining(
             read_bytes_fn=read_bytes_fn,
         )
 
+        if candidate_tpe:
+            pipeline.validate_input(manifest_path, dataset)
+        if ledger.get("pending_tpe") is not None:
+            raise IntegrityError("Interrupted candidate run quarantined, refusing restart")
         existing_entry = ledger["versions"].get(dataset.version)
         if existing_entry is not None:
             if hmac.compare_digest(existing_entry["dataset_fingerprint"], dataset.dataset_fingerprint):
+                committed = _verify_committed_run_dir(output_dir / RUNS_DIRNAME / dataset.version)
+                if committed.get("candidate_tpe", False) is not candidate_tpe:
+                    raise IntegrityError("Candidate TPE mode mismatch for committed version")
+                final = {}
+                if candidate_tpe and committed["status"] == "COMPLETED":
+                    final = _candidate_result(output_dir, dataset.version, existing_entry)
+                    # JSON object keys are strings. Restore the gate's Python fold indices.
+                    for key in ("fold_delta", "diagnostics"):
+                        final["gate"][key] = {int(k): v for k, v in final["gate"][key].items()}
                 return {
+                    **final,
                     "status": "NOOP_ALREADY_SUCCEEDED",
                     "version": dataset.version,
                     "previous_status": existing_entry["status"],
@@ -1528,6 +1577,7 @@ def run_scheduled_retraining(
                 "as_of_utc": dataset.as_of_utc_str,
                 "max_prediction_date": max_pred_date_str,
                 "row_count": len(dataset.rows),
+                **({"candidate_tpe": True} if candidate_tpe else {}),
                 "ledger_entry": {
                     "version": dataset.version,
                     "status": "SKIPPED_NO_NEW_ROWS",
@@ -1570,6 +1620,12 @@ def run_scheduled_retraining(
             config["split"],
             previously_viewed_max_date=prev_viewed_date,
         )
+
+        snapshots = {}
+        if candidate_tpe:
+            snapshots = stack.enter_context(pipeline.reserve(
+                output_dir, manifest_path, dataset, split, ledger
+            ))
 
         X_train, y_train = _rows_to_xy(split.train_rows)
         X_dev, y_dev = _rows_to_xy(split.dev_rows)
@@ -1678,8 +1734,11 @@ def run_scheduled_retraining(
         )
         passes_bal_acc = bal_acc_delta >= -float(criteria["max_balanced_accuracy_drop"])
         passes_acc = acc_delta >= -float(criteria["max_accuracy_drop"])
-        accepted = bool(passes_primary and passes_baseline and passes_bal_acc and passes_acc)
+        passes_schedule = bool(passes_primary and passes_baseline and passes_bal_acc and passes_acc)
+        accepted = passes_schedule and not candidate_tpe
         decision = "CANDIDATE_ACCEPTED_SYNTHETIC_ONLY" if accepted else "NO_IMPROVEMENT"
+        if candidate_tpe:
+            decision = "SCHEDULE_PASSED_PENDING_TPE" if passes_schedule else "SCHEDULE_FAILED_PENDING_TPE"
 
         candidate_model_bytes = _canonical_json_bytes(best_candidate_model)
         candidate_model_sha256 = _sha256_bytes(candidate_model_bytes)
@@ -1826,6 +1885,7 @@ def run_scheduled_retraining(
             "new_viewed_max_prediction_date": split.eval_dates[-1].isoformat(),
             "new_viewed_eval_window": eval_window,
             "new_active_incumbent": new_incumbent_ref,
+            **({"candidate_tpe": True} if candidate_tpe else {}),
             "updates_active_incumbent": accepted,
             "updates_latest_data_version": True,
         }
@@ -1837,12 +1897,15 @@ def run_scheduled_retraining(
             files_to_write={
                 "manifest_snapshot.json": manifest_snapshot_payload,
                 "row_index.json": row_index_payload,
+                **snapshots,
                 "candidate_model.json": candidate_model_bytes,
                 "report.json": _canonical_json_bytes(report),
             },
             committed_template=committed_template,
             fail_point=fail_point,
         )
+        if candidate_tpe:
+            return pipeline.finish(output_dir, dataset, split, ledger, passes_schedule)
         return report
 
 
@@ -1850,6 +1913,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Isolated synthetic-only v10 scheduled retraining runner."
     )
+    parser.add_argument("--candidate-tpe", action="store_true",
+                        help="Run one-shot synthetic TPE gate without updating the incumbent.")
     parser.add_argument("--config", type=Path, help="Path to fixed JSON retraining config.")
     parser.add_argument("--manifest", type=Path, help="Path to provisional synthetic dataset manifest JSON.")
     parser.add_argument("--output-dir", type=Path, required=True, help="Dedicated isolated output directory.")
@@ -1886,6 +1951,7 @@ def main(argv: list[str] | None = None) -> int:
                 output_dir=args.output_dir,
                 runtime_enable_synthetic=bool(args.enable_synthetic_retraining),
                 runtime_synthetic_only=bool(args.synthetic_only),
+                candidate_tpe=args.candidate_tpe,
             )
         sys.stdout.write(json.dumps(res, sort_keys=True) + "\n")
         return 0
