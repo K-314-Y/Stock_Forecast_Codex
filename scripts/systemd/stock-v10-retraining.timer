@@ -1,0 +1,15 @@
+# Disabled-by-default systemd timer template for isolated v10 SYNTHETIC-ONLY retraining.
+# Do NOT enable via systemctl unless conducting an explicit synthetic-only test.
+
+[Unit]
+Description=Daily Timer for Stock v10 Isolated Synthetic-Only Retraining (Disabled by Default)
+ConditionPathExists=/etc/stock-v10/synthetic-retraining.enabled
+
+[Timer]
+OnCalendar=*-*-* 02:30:00 UTC
+Persistent=false
+Unit=stock-v10-retraining.service
+
+[Install]
+# Disabled by default; requires explicit operator enablement.
+WantedBy=timers.target
