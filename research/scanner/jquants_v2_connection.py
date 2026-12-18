@@ -29,6 +29,7 @@ from .jquants_ingest import ApiError, is_ordinary_equity, load_env
 
 ENDPOINT = "https://api.jquants.com/v2/equities/bars/daily"
 MASTER_ENDPOINT = "https://api.jquants.com/v2/equities/master"
+CALENDAR_ENDPOINT = "https://api.jquants.com/v2/markets/calendar"
 RETRY_STATUSES = {429, 500, 502, 503, 504}
 ACCOUNT_LIMIT_MIN_WAIT = 60
 
@@ -148,7 +149,7 @@ class DailyConnection:
             raise ConnectionFailure("JQUANTS_REQUEST_WAIT_INCOMPLETE")
 
     def _page(self, params, *, endpoint=ENDPOINT):
-        if endpoint not in (ENDPOINT, MASTER_ENDPOINT):
+        if endpoint not in (ENDPOINT, MASTER_ENDPOINT, CALENDAR_ENDPOINT):
             raise ConnectionFailure("JQUANTS_ENDPOINT_NOT_ALLOWED")
         for attempt in range(self.max_attempts):
             request = urllib.request.Request(endpoint + "?" + urllib.parse.urlencode(params),

@@ -1,0 +1,10 @@
+[Unit]
+Description=Schedule private J-Quants history planning daily
+
+[Timer]
+OnCalendar=*-*-* 07:30:00 Asia/Tokyo
+Persistent=false
+Unit=jquants-auto-acquisition.service
+
+[Install]
+WantedBy=timers.target
