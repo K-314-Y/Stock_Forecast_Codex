@@ -1245,28 +1245,46 @@ def _verify_root_git_ignored(root: Path) -> None:
     resolved_root = root.resolve(strict=True)
     if ".git" in resolved_root.parts:
         raise DatasetValidationError("root_inside_git_dir")
+    env = os.environ.copy()
+    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_CEILING_DIRECTORIES", "GIT_INDEX_FILE",
+                "GIT_COMMON_DIR"):
+        env.pop(key, None)
+    marker = False
+    for parent in (resolved_root, *resolved_root.parents):
+        git = parent / ".git"
+        try:
+            st = git.lstat()
+        except FileNotFoundError:
+            continue
+        # An empty sandbox mount has no Git metadata. Keep checking ancestors.
+        if not stat.S_ISDIR(st.st_mode) or any(git.iterdir()):
+            marker = True
+            break
     try:
         inside = subprocess.run(
             ["git", "-C", str(resolved_root), "rev-parse", "--is-inside-work-tree"],
+            env=env,
             capture_output=True,
             text=True,
             check=False,
             timeout=5,
         )
     except FileNotFoundError:
-        for parent in (resolved_root, *resolved_root.parents):
-            if (parent / ".git").exists():
-                raise DatasetValidationError("git_binary_unavailable")
+        if marker:
+            raise DatasetValidationError("git_binary_unavailable")
         return
     except (subprocess.SubprocessError, OSError) as exc:
         raise DatasetValidationError("git_check_failed") from exc
 
     if inside.returncode != 0 or inside.stdout.strip() != "true":
+        if marker:
+            raise DatasetValidationError("git_check_failed")
         return
 
     try:
         top = subprocess.run(
             ["git", "-C", str(resolved_root), "rev-parse", "--show-toplevel"],
+            env=env,
             capture_output=True,
             text=True,
             check=False,
@@ -1286,7 +1304,8 @@ def _verify_root_git_ignored(root: Path) -> None:
 
     try:
         chk = subprocess.run(
-            ["git", "-C", str(toplevel), "check-ignore", "-q", "--", rel_path],
+            ["git", "-C", str(toplevel), "check-ignore", "--no-index", "-q", "--", rel_path],
+            env=env,
             capture_output=True,
             text=True,
             check=False,
@@ -1299,7 +1318,8 @@ def _verify_root_git_ignored(root: Path) -> None:
 
     try:
         tracked = subprocess.run(
-            ["git", "-C", str(toplevel), "ls-files", "--", rel_path],
+            ["git", "-C", str(toplevel), "--literal-pathspecs", "ls-files", "--", rel_path],
+            env=env,
             capture_output=True,
             text=True,
             check=False,
