@@ -138,7 +138,7 @@ def check_generation(row, prior):
         require(row["champion"] == prior["champion"])
 
 
-def journal(fd, anchor=False):
+def journal(fd, anchor=False, *, notice=NOTICE, audit_row=None, clock=None):
     """Immutable generations. Directory head also detects lost tail files."""
     names = sorted(set(os.listdir(fd)) - {"config.json"})
     initial_head = os.getxattr(fd, HEAD) if names else None
@@ -150,9 +150,11 @@ def journal(fd, anchor=False):
         raw = read(fd, name)
         prior = last
         last = catalog._loads_strict_json(raw)
-        require(last["previous"] == previous and last["notice"] == NOTICE)
+        require(last["previous"] == previous and last["notice"] == notice)
         previous = digest(raw)
         check_generation(last, prior)
+        if audit_row is not None:
+            audit_row(last)
         if "calendar_count" in last or "calendar_sha" in last:
             require(type(last["calendar_count"]) is int and last["calendar_count"] >= last["count"])
             catalog._validate_sha256_str(last["calendar_sha"])
@@ -177,8 +179,8 @@ def journal(fd, anchor=False):
     def append(status, **fields):
         nonlocal previous
         check_head()
-        raw = encode(dict(previous=previous, notice=NOTICE, status=status,
-                          recorded_at_jst=datetime.now(JST).isoformat(), **fields))
+        raw = encode(dict(previous=previous, notice=notice, status=status,
+                          recorded_at_jst=(clock() if clock else datetime.now(JST)).isoformat(), **fields))
         name = f"{len(names)+1:08}.json"
         handle = os.open(".pending", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                          0o600, dir_fd=fd)
@@ -233,7 +235,7 @@ def validate(rows, codes, sessions, last):
     return bars, history.hexdigest()
 
 
-def snapshot(root, cfg, last, anchor_stack=None):
+def snapshot(root, cfg, last, anchor_stack=None, *, through=None):
     codes = catalog._normalize_codes_arg(cfg["codes"])
     calendar = cfg["contract_sessions"]
     require(calendar == catalog._normalize_sessions_arg(calendar))
@@ -256,7 +258,7 @@ def snapshot(root, cfg, last, anchor_stack=None):
         require(state["available_at"] is None and state["has_non_unit_adj_factor"] is False)
         sessions = state["expected_sessions"]
         n = len(sessions)
-        require(n and sessions == calendar[:n] and day(sessions[-1]) <= today())
+        require(n and sessions == calendar[:n] and day(sessions[-1]) <= (today() if through is None else through))
         require(state["codes"] == codes and state["row_count"] == n * len(codes))
         version, sha = record["version"], record["version_sha256"]
         if last:
@@ -304,10 +306,10 @@ def split(days, viewed):
     return (early, inner, train, outer) if len(early) >= BLOCK else None
 
 
-def dataset(indices, days, sessions, codes, bars):
+def dataset(indices, days, sessions, codes, bars, feature_end=cutoff):
     x, y = [], []
     for i in indices:
-        end = cutoff(days, i)
+        end = feature_end(days, i)
         for code in codes:
             window = [bars[s, code] for s in sessions[end-20:end]]
             first, latest = window[0], window[-1]
@@ -394,13 +396,13 @@ def improves(candidate, base):
             and candidate["balanced_accuracy"] >= base["balanced_accuracy"])
 
 
-def prepare(parts, days, sessions, codes, bars):
+def prepare(parts, days, sessions, codes, bars, *, feature_end=cutoff):
     early, inner, train, outer = parts
     fits = []
     for indices in (early, train):
         try:
             with np.errstate(all="raise"):
-                x, y = dataset(indices, days, sessions, codes, bars)
+                x, y = dataset(indices, days, sessions, codes, bars, feature_end)
         except (FloatingPointError, OverflowError):
             return None
         if not (np.isfinite(x).all() and np.isfinite(y).all() and set(y) == {0, 1, 2}):
@@ -409,10 +411,10 @@ def prepare(parts, days, sessions, codes, bars):
     return fits[0], inner, fits[1], outer
 
 
-def evaluate(parts, days, sessions, codes, bars, champion):
+def evaluate(parts, days, sessions, codes, bars, champion, *, feature_end=cutoff):
     early, inner, fit, outer = parts
-    candidate, trials = select(early, dataset(inner, days, sessions, codes, bars))
-    x, y = dataset(outer, days, sessions, codes, bars)
+    candidate, trials = select(early, dataset(inner, days, sessions, codes, bars, feature_end))
+    x, y = dataset(outer, days, sessions, codes, bars, feature_end)
     prior = np.bincount(fit[1], minlength=3) / len(fit[1])
     frequency = score(y, np.tile(prior, (len(y), 1)))
     base = candidate_score(champion, fit, x, y)
