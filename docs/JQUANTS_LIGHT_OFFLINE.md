@@ -51,3 +51,53 @@ Light の実 API 入口はない。Free timer 停止、実行中サービスな�
 ### Stage3 回帰結果
 
 上記の再現手順（既存 optuna-venv とローカルキャッシュの pytest、出力捕捉あり）で **288件＋155サブテスト合格、16.84秒**。追加32件。2銘柄・複数区間・小数・ページング、連休と06時境界、730日境界、429・500・欠損・係数・出来高・価格の異常、staging 破棄、再開、ハッシュ改変、NO_OP、末尾追加、窓前進、期限・厳密な真偽値・パス・ロック・実接続への遷移防止を含む。既存テストは無変更。
+
+## Stage4 管理者用の接続候補（基準 973a155）
+
+本人による別途の契約・切替承認まで実行禁止。今回の検証は合成データとstubだけ。監督者が確認した追加事前レビューのConditional Goに基づく。追加の外部照会・事後レビューなし。Stage2のアカウントや独自catalogは使わない。
+
+### 実機で切替前に確認すること
+
+1. 本人が発効済みLightの利用範囲、保存・研究・学習の条件、直接取得、期間、データ仕様と利用枠を確認する。私的な過去比較に限定する。Freeの対象timerがdisabledかつinactive、serviceがinactiveであり、手動・別ホストを含め同じAPIアカウントの他処理がないことを管理者が独立に確認し、切替中も排他を維持する。本モジュールは停止・起動・systemd変更を行わない。
+2. LinuxのGit外に1アカウントにつき一つの専用親ディレクトリを決める。直下に新しいLight専用home、その中に dataset、空の journal、config.json だけを置く。ディレクトリは本人所有0700、設定は本人所有0600の通常ファイル、絶対正規パス、リンクなし。flock、user xattr、fsync、/proc/self/fd、renameat2が必要。datasetは既存形式のrawとversionsを同居させる。Freeと共有・コピー・別名マウントしない。旧Free journalは別領域の本人所有0700を指定し、対象全世代が揃っていることとheadを管理者記録に照合する。Freeのconfigは読み込まない。
+3. 設定のトップレベルは次の6項目だけ。具体的な合成例は tests/test_jquants_light_activation.py の setup にある。承認済み設定を配布する機能はない。
+
+|項目|条件|
+|---|---|
+|profile|LIGHT_PRIVATE_V1|
+|codes|昇順、重複なし、既存形式の銘柄コード1〜15件|
+|free_journal|旧Free journalの絶対パス|
+|approved|本人による切替承認の真偽値|
+|contract|confirmed_on（発効確認日を含む）、expires_on（期限日を含まない）はJSTのYYYY-MM-DD。confirmed、private_use、direct、exclusiveはすべて厳密なtrue|
+|calendar|事前に独立確認した公式暦。既存fetch_calendar形式のsource、retrieved_at、from、to、days。暦日ごとにDateとHolDivを連続収録し、将来の運用予定期間も含める。取得時刻は未来不可。署名や出典の真偽をオフラインでは証明できない|
+
+### 起動順序と保管
+
+入口は research.small_mvp.jquants_light_activation.run。管理者が用意する信頼済みの呼び出し元から、毎回新しいプロセスで次の形で呼ぶ。clock はタイムゾーン付き現在日時、system は実機で都度取り直した対象timerのUnitFileState、ActiveState、serviceのActiveStateをこの順のtupleで返す関数とする。取得失敗・不明・別unitは例外で停止させる。固定値で代用しない。実機用unit照合、時刻同期監視、外部保管庫、常駐CLIは未実装。
+
+```python
+from research.small_mvp import jquants_light_activation as light
+
+report = light.run(home, action, clock=clock, system=system, seal=external_seal,
+                   connect=light.daily_connection if action == "acquire" else None)
+```
+
+- 初回の plan だけ external_seal=None。無通信・書込なし。windowsは取得可能期間の概算で既取得分を含む。JST06時前は前々日、以降は前日まで。5年前の応当日＋14日から両端込み最大730暦日。floor、free_head、設定・ソース・パスと実体・暦・評価規則を含むanchorの照合後、sealを同一UIDで巻き戻せない管理者台帳に保存する。
+- init にそのsealを渡し、一度だけhomeの拡張属性にnoticeを固定する。以後planも最新の外部sealが必須。旧journalはO_RDONLYと共有flockで毎回全件検証する。完了済み評価なし、未完了予約、STOP、欠番、未移行の旧式のみの履歴、head不一致は停止。評価floorは完了済み最大label_end。設定・契約更新・暦延長・コード変更・Free更新でも自動再初期化しない。更新時は別途レビューした移行手順が必要。新homeでやり直さない。
+- acquire は明示的に接続関数を渡した場合のみ。親・home・journalを非待機排他し、datasetのロック下で残りの先頭を検証。窓外なら短縮せず停止。公式暦の未取得区間を再照合し、日足を全銘柄分検証して区間単位で原子的に追加する。DailyConnectionは開始時15秒待機、4rpm、試行1回。待機後も認可を再確認する。失敗時は完成区間を残す。銘柄ごとの上場期間・IPO・休止・欠損・分割等で5年分の完全取得は保証しない。欠損、非1調整係数、価格・出来高ゼロなどを補完しない。取得済みの既存形式catalogから直接learnも可能。acquireによる続きの取得にはStage3のLight命名規則が必要。
+- learn は無通信。既存snapshotで履歴prefixと版を検証し、予測日前20営業日の特徴量と翌営業日ラベルを使用。内外の学習label_endは評価開始未満。初回はFreeのfloorより後の直近20予測日、次は前回Lightのlabel_endより後の先頭20日。不足はHELD。同一版はNOOP。prepare後、RESERVEDを永続化してからevaluateしCOMPLETEDを追記する。既存Freeの85日とNOTICEは省略時のまま。四つのqualificationフラグはfalse、available_atはnull。PIT_UNVERIFIED / NO_OFFICIAL_PROMOTION。正式予測、Freeze、Outcomeや学習資格への転用不可。
+- 成功ごとに返却されたseal、head、anchor、floor、free_headを外部台帳に追記し、次回はその最新値を渡す。sealはanchorとLight journal headのハッシュで、未評価のraw/catalog自体を外部封印しない。書込後の異常終了、台帳更新失敗、STOPPED、予約残り、履歴不一致では停止し、独立に監査する。ファイル削除、seal取り直し、再評価は禁止。
+
+親のflockは同じ親を使う協調処理に限られる。既存Freeや別ホストを含む全経路排他は未検証。同一UIDが全履歴・xattr・外部記録まで戻す操作や、差し替え・別アカウント領域の偽装は防げない。ソースの固定は主要Pythonファイルのハッシュで、依存環境や実行バイナリの証明は含まない。実機での管理者照合を省略しない。
+
+### Stage4 合成回帰記録
+
+上記再現手順の対象ファイルを使用し、既存optuna-venvとローカルキャッシュのpytestで出力捕捉あり。各実行の終了コードは0。
+
+|対象|合格件数|サブテスト合格|秒|
+|---|---:|---:|---:|
+|test_jquants_light_activation.py 単独|37|0|6.39|
+|既存回帰（新規37件を除外）|288|155|17.09|
+|全体|325|155|20.46|
+
+既存loop生成の合成Free journal、複数銘柄の小数日足からcatalog作成と学習、HELD後の追加、NOOP、予約中断、巻き戻し、認可前拒否、stubでの公式暦不一致を含む。実接続、実契約、実Freeデータ、実timer、実機のレート・同時実行は未検証。

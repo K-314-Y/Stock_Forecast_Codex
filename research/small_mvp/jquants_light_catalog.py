@@ -154,7 +154,6 @@ def rehearse(account, *, client, clock, calendar, expected_sessions):
 
 
 def _collect(fd, codes, days, client, now, authorize, inspect):
-    start, end = days[0], days[-1]
 
     class Pages:
         def _page(self, params):
@@ -170,9 +169,14 @@ def _collect(fd, codes, days, client, now, authorize, inspect):
                 raise collector.CollectionError("FAKE_HTTP_ERROR")
             return body, dict(response_body_sha256=digest(encode(body)), retrieved_at=now.isoformat())
 
+    publish_chunk(fd, codes, days, Pages(), now, authorize, inspect)
+
+
+def publish_chunk(fd, codes, days, pages, now, authorize, inspect, *, clock=None):
+    start, end = days[0], days[-1]
     acquired = []
     for code in codes:
-        rows, sources = collector.fetch_code(Pages(), code, start, end, days)
+        rows, sources = collector.fetch_code(pages, code, start, end, days)
         parsed = dataset._loads_strict_json(encode(rows), parse_float_decimal=True)
         policy.check_rows(parsed, code, tuple(map(date.fromisoformat, days)))
         acquired.append((code, rows, sources))
@@ -182,4 +186,4 @@ def _collect(fd, codes, days, client, now, authorize, inspect):
         require(inspect(handle, name) == days)
 
     target = Path(f"/proc/self/fd/{fd}") / f"jquants_history_light_{start}_{end}"
-    collector._publish(fd, target, start, end, days, acquired, now, verify=verify)
+    collector._publish(fd, target, start, end, days, acquired, clock() if clock else now, verify=verify)
