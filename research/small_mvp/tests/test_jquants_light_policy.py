@@ -38,13 +38,13 @@ def test_plan_without_contract_and_even_valid_contract_has_no_execution():
     assert before == p.plan(NOW)
     assert before.profile == "LIGHT_OFFLINE_V1"
     assert before.rpm == 4
-    assert before.chunks[0][0] == date(2019, 3, 2)
+    assert before.chunks[0][0] == date(2019, 3, 15)
     assert before.chunks[-1][1] == TODAY-p.DAY
     assert len(before.chunks) == 3
     assert all(1 <= (b-a).days+1 <= 730 for a, b in before.chunks)
     assert all(b+p.DAY == c for (_, b), (c, _) in zip(before.chunks, before.chunks[1:]))
     assert p.plan(NOW.replace(hour=20, minute=59)).chunks[-1][1] == TODAY-2*p.DAY
-    assert p.plan(datetime(2026, 1, 1, 6, tzinfo=p.JST), 1).chunks[0][0] == date(2021, 1, 2)
+    assert p.plan(datetime(2026, 1, 1, 6, tzinfo=p.JST), 1).chunks[0][0] == date(2021, 1, 15)
     with pytest.raises(ValueError):
         p.plan(NOW.replace(tzinfo=None))
     for rpm in (False, 0, 5, 4.0):

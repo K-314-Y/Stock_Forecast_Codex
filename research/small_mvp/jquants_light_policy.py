@@ -77,9 +77,11 @@ def plan(now: datetime, rpm: int = 4) -> Plan:
     local = _local(now)
     today = local.date()
     end = today - (1 if local.hour >= 6 else 2) * DAY
-    # Round a Feb 29 anniversary up to March 1, then reserve one more day.
+    while end.weekday() >= 5:  # synthetic calendar only
+        end -= DAY
+    # Round a Feb 29 anniversary up to March 1, then reserve two weeks.
     anniversary = today.replace(year=today.year - 5, day=1) + (today.day - 1) * DAY
-    start = anniversary + DAY
+    start = anniversary + 14 * DAY
     chunks = []
     while start <= end:
         stop = min(start + 729 * DAY, end)

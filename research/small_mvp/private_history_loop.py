@@ -304,10 +304,10 @@ def split(days, viewed):
     return (early, inner, train, outer) if len(early) >= BLOCK else None
 
 
-def dataset(indices, days, sessions, codes, bars):
+def dataset(indices, days, sessions, codes, bars, feature_end=cutoff):
     x, y = [], []
     for i in indices:
-        end = cutoff(days, i)
+        end = feature_end(days, i)
         for code in codes:
             window = [bars[s, code] for s in sessions[end-20:end]]
             first, latest = window[0], window[-1]
@@ -394,13 +394,13 @@ def improves(candidate, base):
             and candidate["balanced_accuracy"] >= base["balanced_accuracy"])
 
 
-def prepare(parts, days, sessions, codes, bars):
+def prepare(parts, days, sessions, codes, bars, *, feature_end=cutoff):
     early, inner, train, outer = parts
     fits = []
     for indices in (early, train):
         try:
             with np.errstate(all="raise"):
-                x, y = dataset(indices, days, sessions, codes, bars)
+                x, y = dataset(indices, days, sessions, codes, bars, feature_end)
         except (FloatingPointError, OverflowError):
             return None
         if not (np.isfinite(x).all() and np.isfinite(y).all() and set(y) == {0, 1, 2}):
@@ -409,10 +409,10 @@ def prepare(parts, days, sessions, codes, bars):
     return fits[0], inner, fits[1], outer
 
 
-def evaluate(parts, days, sessions, codes, bars, champion):
+def evaluate(parts, days, sessions, codes, bars, champion, *, feature_end=cutoff):
     early, inner, fit, outer = parts
-    candidate, trials = select(early, dataset(inner, days, sessions, codes, bars))
-    x, y = dataset(outer, days, sessions, codes, bars)
+    candidate, trials = select(early, dataset(inner, days, sessions, codes, bars, feature_end))
+    x, y = dataset(outer, days, sessions, codes, bars, feature_end)
     prior = np.bincount(fit[1], minlength=3) / len(fit[1])
     frequency = score(y, np.tile(prior, (len(y), 1)))
     base = candidate_score(champion, fit, x, y)
