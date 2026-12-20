@@ -5,7 +5,7 @@ import fcntl
 import os
 import stat
 import sys
-import time
+from time import sleep
 from pathlib import Path
 
 from . import jquants_light_catalog as bridge
@@ -103,7 +103,7 @@ def _source():
     return _hash([digest(Path(module.__file__).read_bytes()) for module in modules])
 
 
-def run(home, action, *, clock, system, seal=None, connect=None):
+def run(home, action, *, clock, system, seal=None, connect=None, admin=None):
     """plan is read-only. Supply the independently retained seal on every mutation."""
     require(action in ("plan", "init", "learn", "acquire"))
     require(connect is None or action == "acquire")
@@ -117,6 +117,14 @@ def run(home, action, *, clock, system, seal=None, connect=None):
         require(set(cfg) == FIELDS and cfg["profile"] == PROFILE and cfg["approved"] is True)
         codes = bridge._codes(cfg["codes"])
         require(codes == cfg["codes"])
+        require(type(cfg["contract"]) is dict)
+        contract = dict(cfg["contract"])
+        for key in ("confirmed_on", "expires_on"):
+            contract[key] = day(contract[key])
+        contract = policy.Contract(**contract)
+        now = policy._local(clock())
+        policy.check_contract(contract, now, metadata=(home/"config.json").lstat(),
+                              owner_uid=os.geteuid())
         free = Path(cfg["free_journal"])
         for excluded in (free, bridge.collector.BASE):
             require(not home.is_relative_to(excluded) and not excluded.is_relative_to(home))
@@ -127,12 +135,9 @@ def run(home, action, *, clock, system, seal=None, connect=None):
         handles = [(home.parent, account), (home, base), (root, data), (job, output), (free, old)]
         ids = [_identity(*pair) for pair in handles]
         require(len({tuple(i[1:]) for i in ids}) == len(ids))
-        require(type(cfg["contract"]) is dict)
-        contract = dict(cfg["contract"])
-        for key in ("confirmed_on", "expires_on"):
-            contract[key] = day(contract[key])
-        contract = policy.Contract(**contract)
-        now = policy._local(clock())
+        if admin is not None:
+            require(seal is None)
+            seal = admin.prepare(home, free, handles)
         latest = now
 
         def gate():
@@ -140,6 +145,8 @@ def run(home, action, *, clock, system, seal=None, connect=None):
             current = policy._local(clock())
             require(current >= latest and current.date() == now.date())
             latest = current
+            if admin is not None:
+                admin.check()
             state = system()
             require(type(state) is tuple and state == STOPPED)
             require([_identity(*pair) for pair in handles] == ids)
@@ -202,6 +209,8 @@ def run(home, action, *, clock, system, seal=None, connect=None):
             _storage(data)
             if last:
                 loop.snapshot(root, scope, last, through=through)
+            if admin is not None:
+                require(os.environ.get("JQUANTS_API_KEY", "").strip())
             status = _acquire(root, data, cfg, sessions, now, through, verify, connect)
             verify()
             return result(status)
@@ -260,7 +269,7 @@ def daily_connection(verify):
 
     verify()
     # A previous cooperating process may have just released the account lock.
-    time.sleep(15)
+    sleep(15)
     verify()
     key = bridge.auto.load_env()
     verify()

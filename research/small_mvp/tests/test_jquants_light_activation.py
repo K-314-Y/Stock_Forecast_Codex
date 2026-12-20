@@ -154,10 +154,7 @@ def test_before_credentials(setup, fault, monkeypatch):
     factory.assert_not_called()
 
 
-def test_acquire(setup):
-    home, _, cfg = setup
-    calls = []
-
+def fake_client(cfg, calls):
     class Client:
         def _page(self, params, **kw):
             calls.append(params)
@@ -169,10 +166,16 @@ def test_acquire(setup):
             return dict(data=rows), dict(response_body_sha256="a"*64, response_body_bytes=42,
                                          retrieved_at=NOW.isoformat())
 
+    return Client()
+
+
+def test_acquire(setup):
+    home, _, cfg = setup
+    calls = []
     seal = init(home)
-    run(home, "acquire", seal, connect=lambda _: Client())
+    run(home, "acquire", seal, connect=lambda _: fake_client(cfg, calls))
     assert len(calls) == 3
-    assert run(home, "acquire", seal, connect=lambda _: Client())["status"] == "NO_OP"
+    assert run(home, "acquire", seal, connect=lambda _: fake_client(cfg, calls))["status"] == "NO_OP"
     assert len(calls) == 3
     assert run(home, "learn", seal)["status"] == "COMPLETED"
 
@@ -249,7 +252,7 @@ def test_adapter_with_stub(setup, monkeypatch):
 
     monkeypatch.setattr(light.bridge.auto, "DailyConnection", Stub)
     monkeypatch.setattr(light.bridge.auto, "load_env", lambda: events.append("stub"))
-    monkeypatch.setattr(light.time, "sleep", lambda seconds: events.append(seconds))
+    monkeypatch.setattr(light, "sleep", lambda seconds: events.append(seconds))
     with pytest.raises(ValueError):
         run(home, "acquire", seal, connect=light.daily_connection)
     assert events == [15, "stub", "open", "wait", "request"]

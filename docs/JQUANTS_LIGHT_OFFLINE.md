@@ -73,14 +73,79 @@ Light の実 API 入口はない。Free timer 停止、実行中サービスな�
 
 ### 起動順序と保管
 
-入口は research.small_mvp.jquants_light_activation.run。管理者が用意する信頼済みの呼び出し元から、毎回新しいプロセスで次の形で呼ぶ。clock はタイムゾーン付き現在日時、system は実機で都度取り直した対象timerのUnitFileState、ActiveState、serviceのActiveStateをこの順のtupleで返す関数とする。取得失敗・不明・別unitは例外で停止させる。固定値で代用しない。実機用unit照合、時刻同期監視、外部保管庫、常駐CLIは未実装。
+管理者用CLIは既存の `jquants_light_activation.run` を呼ぶ。Linuxで依存関係を導入済みの信頼できるPythonを使い、リポジトリ直下の本人端末から一操作ずつ実行する。Live未検証。課金前に試せるのは次の `check` だけ。
 
-```python
-from research.small_mvp import jquants_light_activation as light
-
-report = light.run(home, action, clock=clock, system=system, seal=external_seal,
-                   connect=light.daily_connection if action == "acquire" else None)
+```bash
+python -B -m research.small_mvp.jquants_light_cli check
 ```
+
+`check` は設定・seal・Free journal・認証情報を読まない。毎回 `/usr/bin/systemctl --user show` をLC_ALL=C、5秒制限で実行する。jquants-scheduled-backfill と v10-private-history の各 .timer / .service のId一致、loaded、inactive、dead、timerはdisabled、serviceはdisabledまたはstaticが必要。READY_FOR_ADMIN_REVIEW（終了0）はこの検査の通過だけを示す。本人承認、契約の発効、時刻同期、全経路の停止確認は管理者が行う。BLOCKED（2）・ERROR（1）など非0なら停止。CLIにunit操作はない。
+
+#### 発効後に管理者が用意する設定と保管先
+
+以下は実行できない架空の `config.json`。本人承認前、契約未設定、暦は形式例の1日だけ。上表に従い、対象期間の全暦日、実際の確認内容と日付、独立に照合した旧journalを設定する。初回取得の先頭営業日は取得可能範囲内、暦の末尾は取得対象最終日以降とする。評価に必要な履歴とFreeの最終label_end以後の余裕を確保する。キーは設定に含めない。
+
+```json
+{
+  "profile": "LIGHT_PRIVATE_V1",
+  "codes": ["12340", "56780"],
+  "approved": false,
+  "free_journal": "/example/free/journal",
+  "contract": {
+    "confirmed_on": null, "expires_on": null,
+    "confirmed": false, "private_use": false, "direct": false, "exclusive": false
+  },
+  "calendar": {
+    "source": "https://jpx-jquants.com/ja/spec/mkt-cal",
+    "retrieved_at": "2021-02-10T06:00:00+09:00",
+    "from": "2021-02-09", "to": "2021-02-09",
+    "days": [{"Date": "2021-02-09", "HolDiv": "1"}]
+  }
+}
+```
+
+別途、repo・Light・Freeから独立した本人所有0700の専用保管ディレクトリを固定する。入力sealと出力receiptはその直下、所有者本人、0600、通常ファイル、単一リンク。絶対正規パスのみ。シンボリックリンク・別名マウント禁止。保管先の排他flockは処理終了まで保持する。別の管理者台帳で同一UIDによる巻き戻しを防ぎ、実行日時・操作・対象・入力と出力の記録を照合する。CLIはその台帳を探索・更新しない。
+
+#### 初回pilot（契約発効・本人承認・Free停止確認後のみ）
+
+以下の架空パスを置き換える。Bashで履歴・端末ログへの秘密の記録を避け、各段階で終了0と台帳照合を確認してから次へ進む。一括実行禁止。
+
+```bash
+umask 077
+set +x
+L=/example/account/light
+V=/example/admin-ledger
+cli=(python -B -m research.small_mvp.jquants_light_cli)
+"${cli[@]}" plan "$L"
+```
+
+本人端末でJST日程、floor、free_head、anchor、sealを照合し、外部台帳に初回記録を保存する。照合したsealだけを小文字16進64桁（末尾改行可）で新規作成する。planのJSON全体は入力できない。
+
+```bash
+( set -C; read -r -p 'Verified seal: ' pin && [[ $pin =~ ^[0-9a-f]{64}$ ]] && printf '%s\n' "$pin" > "$V/000.seal" )
+```
+
+初回sealを再確認してから初期化する。
+
+```bash
+"${cli[@]}" init "$L" "$V/000.seal" "$V/001.json"
+```
+
+成功時の新規receiptを外部台帳へ追記し、次回の入力にそのまま指定する。初期化後の再確認例は `"${cli[@]}" plan "$L" "$V/001.json"`。取得前に契約・利用枠・排他を再確認する。acquireだけが通信可能。キーはサブシェルで非表示入力し、未設定なら停止する。
+
+```bash
+( read -rs -p 'API key: ' JQUANTS_API_KEY && printf '\n' && export JQUANTS_API_KEY && "${cli[@]}" acquire "$L" "$V/001.json" "$V/002.json" )
+```
+
+取得結果と新規receiptを独立照合・記録してから私的比較を実行する。
+
+```bash
+"${cli[@]}" learn "$L" "$V/002.json" "$V/003.json"
+```
+
+最後のreceiptも外部台帳に追記する。同じsealが続く場合も必ず最新のreceiptを使う。更新時は先に出力先の不存在を確認し、保管先に `.pending` を永続化する。成功時だけ `.receipt` から新規名に上書き禁止で公開し、親をfsyncして処理中の印を外す。異常終了、台帳更新失敗、残留ファイル、衝突時は証拠を全て保全し、別名・別保管先での再試行、削除、再封印を禁止する。Light側の変更とreceiptは単一トランザクションではない。独立監査と復旧判断が必要。契約更新・暦延長・ソース変更は別途移行が必要。
+
+#### 既存処理の境界
 
 - 初回の plan だけ external_seal=None。無通信・書込なし。windowsは取得可能期間の概算で既取得分を含む。JST06時前は前々日、以降は前日まで。5年前の応当日＋14日から両端込み最大730暦日。floor、free_head、設定・ソース・パスと実体・暦・評価規則を含むanchorの照合後、sealを同一UIDで巻き戻せない管理者台帳に保存する。
 - init にそのsealを渡し、一度だけhomeの拡張属性にnoticeを固定する。以後planも最新の外部sealが必須。旧journalはO_RDONLYと共有flockで毎回全件検証する。完了済み評価なし、未完了予約、STOP、欠番、未移行の旧式のみの履歴、head不一致は停止。評価floorは完了済み最大label_end。設定・契約更新・暦延長・コード変更・Free更新でも自動再初期化しない。更新時は別途レビューした移行手順が必要。新homeでやり直さない。
@@ -101,3 +166,9 @@ report = light.run(home, action, clock=clock, system=system, seal=external_seal,
 |全体|325|155|20.46|
 
 既存loop生成の合成Free journal、複数銘柄の小数日足からcatalog作成と学習、HELD後の追加、NOOP、予約中断、巻き戻し、認可前拒否、stubでの公式暦不一致を含む。実接続、実契約、実Freeデータ、実timer、実機のレート・同時実行は未検証。
+
+### 管理者CLIの合成回帰（基準 cf814cd）
+
+既存optuna-venvとローカルキャッシュのpytestで出力捕捉あり。CLI単独56件合格（exit 0）、上記の全対象381件＋155サブテスト合格（exit 0）。4 unitの異常、実行中の状態変化、契約未確認時のFree参照拒否、合成pilot、receipt公開競合と異常終了後の停止を検証した。checkもsystemctl stubのみ。実機での停止状態や起動可否は判定していない。
+
+独立再試験では待機モックの全体への影響を検出し、モジュール内sleepのみを差し替えるよう修正。評価条件は維持し、同一381件＋155サブテストを2回連続で合格。Carbon実機でcheck=BLOCKED（exit 2）、両Free timerはactive。契約変更、実API通信、稼働設定変更なし。
