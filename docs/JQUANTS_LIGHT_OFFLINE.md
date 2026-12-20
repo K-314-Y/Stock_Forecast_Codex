@@ -36,3 +36,18 @@ Light の実 API 入口はない。Free timer 停止、実行中サービスな�
 
 - private_history_loop、jquants_light_policy、jquants_auto_acquisition、jquants_incremental_dataset、jquants_history_collector、auto_acquisition_catalog_e2e の6ファイルで187件＋14サブテスト合格。Free テストは無変更。Stage1 の開始日期待値2件は14日バッファに合わせた。
 - 上記の再現手順では新規27件を含め256件＋155サブテスト合格。既存の optuna-venv とローカルキャッシュの pytest を使用。合成データのみ。実契約、実データ、実通信、運用切替は検証対象外。先行 Conditional Go を前提に追加の Gemini レビューは実施していない。
+
+## Stage3 既存 snapshot と catalog の合成往復
+
+基準は 1a2ed5f。監督者確認済みの Gemini Pro Orchestrator 事前レビュー（Conditional Go）に基づく。追加の Agy・事後レビューは実施していない。上記 Stage2 の保存先や評価処理には接続しない。
+
+- `jquants_light_catalog.create_fixture` のコンテキスト内だけで `rehearse` を呼ぶ。例は `tests/test_jquants_light_catalog.py` の `test_catalog`。Linux の /tmp に毎回新規作成し、終了時に削除する。LIGHT_FAKE_CATALOG_V1、合成契約、開始日、銘柄、除外パス、所有者専用領域の device/inode を照合。Free BASE と明示した Free パスは文字列上の一致・親子関係を拒否し、Free の実体は開かない。別名マウントや Free 側のリンク先の実機照合は未実施。
+- dataset に raw と既存のバージョンディレクトリを同居させる。別の journal は多重実行防止用で、評価記録は作らない。取得中は dataset も排他し、Linux の /proc/self/fd 経由で保存する。plan/update/load は各 API のロックを使用し、その間 journal のロックを維持する。協調しない同一所有者による差し替えや巻き戻しへの耐性は保証しない。
+- 注入時計の JST 06:00 を境に前々日から前日へ切り替える。既存 calendar_days で公式形式の合成 Date/HolDiv の日付連続性、出典、取得時刻を検査し、営業日一覧と完全一致を要求する。長期の境界試験には営業日を少数に絞った架空暦を使う。実取引暦の正しさや上場期間は未検証。
+- 厳密に FakeClient のみ受理。ページごとの仮想要求枠は同一クライアント内で15秒間隔、受信時刻は合成実行の開始時刻。実時間の待機・プロセス間のレート管理はない。429 等は再試行せず停止する。catalog 独自の実時計による未来時刻拒否も残るため、過去日時の fixture を使う。
+- 既存 fetch_code で全銘柄を取得し、小数は JSON 数値から既存 Decimal 読み込みで検査する。共通の原子保存で rename 前に staging の manifest・ハッシュ・行を検証。両端込み最大730暦日。失敗区間は破棄し、完成済みの連続した先頭部分を再利用する。未取得の先頭が5年前の応当日＋14日より古ければ停止する。既存履歴は削除・短縮しない。全期間完成後だけ plan → update → load を実行し、同一版は NO_OP。保存後の障害では完成 snapshot を残す。
+- available_at は null。権利・PIT・forward・学習・実行資格は付与せず、PIT_UNVERIFIED / NO_OFFICIAL_PROMOTION を維持する。本番入口・service・切替機能はない。次段階で Free journal からの評価 floor 独立固定、契約後限定の管理者切替、Free 停止・本人承認・実パス分離・通信認可の確認と本番 loop 接続を扱う。確認不能時は本番を有効化しない。
+
+### Stage3 回帰結果
+
+上記の再現手順（既存 optuna-venv とローカルキャッシュの pytest、出力捕捉あり）で **288件＋155サブテスト合格、16.84秒**。追加32件。2銘柄・複数区間・小数・ページング、連休と06時境界、730日境界、429・500・欠損・係数・出来高・価格の異常、staging 破棄、再開、ハッシュ改変、NO_OP、末尾追加、窓前進、期限・厳密な真偽値・パス・ロック・実接続への遷移防止を含む。既存テストは無変更。

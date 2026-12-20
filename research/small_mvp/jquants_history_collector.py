@@ -116,7 +116,7 @@ def fetch_code(client, code, start, end, sessions):
 def _write_new(path, value):
     content = (json.dumps(value, ensure_ascii=False, allow_nan=False,
                           separators=(',', ':')) + '\n').encode()
-    with path.open('xb') as stream:
+    with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'wb') as stream:
         stream.write(content)
         stream.flush()
         os.fsync(stream.fileno())
@@ -138,7 +138,6 @@ def collect(name, codes, start, end, sessions, *, rpm=4, client_factory=None,
     if BASE.resolve() != BASE or not _ignored(target):
         raise CollectionError('UNSAFE_OR_NOT_GITIGNORED')
     old_mask = os.umask(0o077)
-    stage = None
     lock = None
     try:
         BASE.mkdir(mode=0o700, exist_ok=True)
@@ -156,8 +155,19 @@ def collect(name, codes, start, end, sessions, *, rpm=4, client_factory=None,
             client = client_factory()
         # Entire run validated in memory before publishing any output.
         acquired = [(code, *fetch_code(client, code, start, end, sessions)) for code in codes]
-        stage = Path(tempfile.mkdtemp(prefix='jquants_history_pending_', dir=BASE))
-        metadata = dict(SNAPSHOT_POLICY, retrieved_at=datetime.now(timezone.utc).isoformat(),
+        return _publish(lock, target, start, end, sessions, acquired, datetime.now(timezone.utc))
+    finally:
+        if lock is not None:
+            os.close(lock)
+        os.umask(old_mask)
+
+
+def _publish(lock, target, start, end, sessions, acquired, retrieved_at, *, verify=None):
+    """Caller holds the root lock and has validated the scope and target."""
+    stage = None
+    try:
+        stage = Path(tempfile.mkdtemp(prefix='jquants_history_pending_', dir=target.parent))
+        metadata = dict(SNAPSHOT_POLICY, retrieved_at=retrieved_at.isoformat(),
                         start=start, end=end, expected_sessions=sessions, files={}, sources={})
         factor_events = exrt_null = factor_unknown = 0
         for code, rows, sources in acquired:
@@ -167,7 +177,7 @@ def collect(name, codes, start, end, sessions, *, rpm=4, client_factory=None,
             factor_events += sum(_number(r['AdjFactor']) not in (None, 0, 1) for r in rows)
             factor_unknown += sum(_number(r['AdjFactor']) in (None, 0) for r in rows)
             exrt_null += sum(r['ExRT'] is None for r in rows)
-        summary = dict(code_count=len(codes), row_count=len(codes) * len(sessions),
+        summary = dict(code_count=len(acquired), row_count=len(acquired) * len(sessions),
                        start=start, end=end, missing_count=0,
                        adjustment_event_candidate_count=factor_events,
                        factor_unconfirmed_count=factor_unknown, exrt_null_count=exrt_null)
@@ -178,6 +188,8 @@ def collect(name, codes, start, end, sessions, *, rpm=4, client_factory=None,
             os.fsync(fd)
         finally:
             os.close(fd)
+        if verify is not None:
+            verify(lock, stage.name)
         # Linux no-replace rename: even an empty pre-existing target is refused.
         import ctypes
         libc = ctypes.CDLL(None, use_errno=True)
@@ -189,9 +201,6 @@ def collect(name, codes, start, end, sessions, *, rpm=4, client_factory=None,
     finally:
         if stage is not None:
             shutil.rmtree(stage)
-        if lock is not None:
-            os.close(lock)
-        os.umask(old_mask)
 
 
 def main(argv=None):
