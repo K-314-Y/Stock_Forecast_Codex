@@ -24,6 +24,10 @@ from engine import v10_scheduled_retraining as shared
 MODELS = ("logistic", "random_forest", "lightgbm", "catboost", "xgboost")
 
 
+TPE_STARTUP = 10
+FINAL_KEYS = {"final_reserved", "final", "final_failed"}
+
+
 @dataclass(frozen=True)
 class CompareConfig:
     study_dir: Path
@@ -37,6 +41,8 @@ class CompareConfig:
     max_new_trials: int | None = None
 
     def validate(self):
+        if self.synthetic_only is not True:
+            raise ValueError("synthetic_only must be strictly True")
         research.ResearchConfig(
             synthetic_only=self.synthetic_only, outer_test_days=self.holdout_days,
             inner_folds=self.inner_folds, inner_test_days=self.inner_test_days,
@@ -239,6 +245,15 @@ def _trial_digest(name, number, params, value):
     return research._canonical_sha256([name, number, params, value])
 
 
+def _qualified(trials, budget):
+    # PRUNED is forbidden and FAIL does not count toward TPE startup.
+    # The eleventh completion therefore used at least ten completed observations.
+    minimum = (4 * budget + 4) // 5
+    if budget > TPE_STARTUP:
+        minimum = max(minimum, TPE_STARTUP + 1)
+    return sum(t.state == TrialState.COMPLETE for t in trials) >= minimum
+
+
 def _open_studies(storage, plans, budget):
     existing = search._preflight_studies(storage, plans, budget)
     studies = {}
@@ -251,7 +266,7 @@ def _open_studies(storage, plans, budget):
         attrs = study.user_attrs
         if (blocked and trials) or attrs.get("attempted", 0) > len(trials):
             raise ValueError("unexpected trial history")
-        if name != MODELS[0] and "final" in attrs:
+        if name != MODELS[0] and FINAL_KEYS.intersection(attrs):
             raise ValueError("unexpected final owner")
         for number, trial in enumerate(trials):
             if trial.number != number or trial.state == TrialState.PRUNED:
@@ -271,9 +286,9 @@ def _open_studies(storage, plans, budget):
                 raise ValueError("invalid trial checksum")
         blocked = len(trials) < budget or trials[-1].state == TrialState.RUNNING
         studies[name] = study
-    if "final" in studies[MODELS[0]].user_attrs and any(
+    if FINAL_KEYS.intersection(studies[MODELS[0]].user_attrs) and any(
         len(study.trials) != budget or any(not t.state.is_finished() for t in study.trials)
-        or not any(t.state == TrialState.COMPLETE for t in study.trials)
+        or not _qualified(study.trials, budget)
         for study in studies.values()
     ):
         raise ValueError("incomplete history after final evaluation")
@@ -301,7 +316,7 @@ def _candidate_error(name, exc):
 
 def _attempt(study, name, seed, columns, splits, windows):
     # A fresh sampler per attempt makes SQLite history sufficient for resume.
-    study.sampler = optuna.samplers.TPESampler(seed=seed)
+    study.sampler = optuna.samplers.TPESampler(seed=seed, n_startup_trials=TPE_STARTUP)
     trial = study.ask()
     study.set_user_attr("attempted", trial.number + 1)
     trial.set_user_attr("seed", seed)
@@ -323,14 +338,23 @@ def _attempt(study, name, seed, columns, splits, windows):
     study.tell(trial, loss)
 
 
+class _FinalCandidateError(Exception):
+    pass
+
+
 def _final(studies, columns, train, test, seed):
     baseline, _ = research._baseline_probs(train, len(test))
     scores = {"class_frequency": _metrics(test, baseline)}
     for name, study in studies.items():
         best = study.best_trial
-        probs = _predict(name, research.derive_seed(seed, "final", name),
-                         best.params, columns, train, test)
-        scores[name] = dict(_metrics(test, probs), trial=best.number, inner_loss=best.value)
+        try:
+            probs = _predict(name, research.derive_seed(seed, "final", name),
+                             best.params, columns, train, test)
+            scores[name] = dict(_metrics(test, probs), trial=best.number, inner_loss=best.value)
+        except Exception as exc:
+            if not _candidate_error(name, exc):
+                raise
+            raise _FinalCandidateError(f"{name}: {type(exc).__name__}: {exc}") from exc
     return scores
 
 
@@ -366,23 +390,44 @@ def run_compare(manifest_path, config: CompareConfig):
                           purged=purged, windows=windows, excluded_windows=excluded)
             if any(s["attempted"] < config.trials_per_model for s in summary.values()):
                 return report
-            if any(not s["counts"].get("COMPLETE") for s in summary.values()):
+            if any(not _qualified(study.trials, config.trials_per_model)
+                   for study in studies.values()):
                 return dict(report, status="FAILED")
-            # Store one atomic report, never feed holdout scores into any sampler.
             owner = studies[MODELS[0]]
             key = research._canonical_sha256([plans, summary])
             attrs = owner.user_attrs
-            if "final" not in attrs:
-                scores = _final(studies, dataset.feature_columns, train, test, config.master_seed)
+            markers = FINAL_KEYS.intersection(attrs)
+            if not markers:
+                # Commit before even the baseline. A crash leaves a spent reservation.
+                owner.set_user_attr("final_reserved", key)
+                try:
+                    scores = _final(studies, dataset.feature_columns, train, test, config.master_seed)
+                except _FinalCandidateError as exc:
+                    error = str(exc)
+                    owner.set_user_attr("final_failed", dict(
+                        error=error, checksum=research._canonical_sha256([key, error])))
+                    return dict(report, status="FAILED", error=error)
                 owner.set_user_attr("final", dict(scores=scores,
                                     checksum=research._canonical_sha256([key, scores])))
-            else:
+            elif attrs.get("final_reserved") != key or len(markers) > 2:
+                raise ValueError("invalid final reservation")
+            elif "final_failed" in attrs:
+                failed = attrs["final_failed"]
+                if (not isinstance(failed, dict) or set(failed) != {"error", "checksum"}
+                        or not isinstance(failed["error"], str) or not failed["error"]
+                        or failed["checksum"] != research._canonical_sha256([key, failed["error"]])):
+                    raise ValueError("invalid final failure")
+                return dict(report, status="FAILED", error=failed["error"])
+            elif "final" in attrs:
                 cached = attrs["final"]
-                if not isinstance(cached, dict) or not isinstance(cached.get("scores"), dict):
+                if (not isinstance(cached, dict) or set(cached) != {"scores", "checksum"}
+                        or not isinstance(cached["scores"], dict)
+                        or set(cached["scores"]) != {*MODELS, "class_frequency"}
+                        or cached["checksum"] != research._canonical_sha256([key, cached["scores"]])):
                     raise ValueError("invalid final checksum")
                 scores = cached["scores"]
-                if cached.get("checksum") != research._canonical_sha256([key, scores]):
-                    raise ValueError("invalid final checksum")
+            else:
+                return dict(report, status="FAILED", error="final evaluation interrupted")
             return dict(report, status="COMPLETE", metrics=scores)
         finally:
             search._close_storage(storage)

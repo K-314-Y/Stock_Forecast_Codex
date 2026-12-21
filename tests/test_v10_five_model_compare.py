@@ -43,12 +43,18 @@ class TestCompare(unittest.TestCase):
     def test_budget_and_gate(self):
         default = five.CompareConfig(self.cfg.study_dir, synthetic_only=True)
         default.validate()
+        with self.assertRaisesRegex(ValueError, "synthetic_only"):
+            five.run_compare(self.path, five.CompareConfig(self.cfg.study_dir))
         self.assertEqual(default.trials_per_model * len(set(five.MODELS)), 500)
         for changes in (dict(trials_per_model=101), dict(trials_per_model=0),
-                        dict(trials_per_model=True), dict(synthetic_only=1)):
+                        dict(trials_per_model=True), dict(synthetic_only=False),
+                        dict(synthetic_only=1)):
             with self.assertRaises(ValueError):
                 self.compare(**changes)
         raw = json.loads(self.path.read_bytes())
+        self.path.write_text(json.dumps(dict(raw, synthetic=False)))
+        with self.assertRaisesRegex(five.shared.ContractViolationError, "non-synthetic"):
+            self.compare()
         self.path.write_text(json.dumps(dict(raw, official=True)))
         with self.assertRaisesRegex(ValueError, "non-synthetic"):
             self.compare()
@@ -116,6 +122,29 @@ class TestCompare(unittest.TestCase):
             self.assertEqual(done, self.compare(trials_per_model=100))
             predict.assert_not_called()
 
+    def test_minimum_success(self):
+        for budget, minimum in [(5, 4), (10, 8), (11, 11), (12, 11), (16, 13), (100, 80)]:
+            for count in (minimum - 1, minimum):
+                trials = [optuna.trial.create_trial(value=1.)] * count
+                trials += [optuna.trial.create_trial(state=five.TrialState.FAIL)] * (budget - count)
+                self.assertEqual(five._qualified(trials, budget), count == minimum)
+
+    def test_99_failures_block_final(self):
+        def predict(name, *args):
+            if name == "logistic" and mock.call_count <= 99:
+                raise ValueError("bad fit")
+            return uniform(name, *args)
+
+        with patch.object(five, "_predict", side_effect=predict) as mock, patch.object(
+                five, "_final") as final:
+            report = self.compare(trials_per_model=100)
+            final.assert_not_called()
+        self.assertEqual(report["status"], "FAILED")
+        self.assertNotIn("metrics", report)
+        model = report["models"]["logistic"]
+        self.assertEqual(model["counts"], {"FAIL": 99, "COMPLETE": 1})
+        self.assertIn("bad fit", model["trials"][98]["error"])
+
     def test_failed_and_abandoned_attempts(self):
         with patch.object(five, "_predict", side_effect=RuntimeError("fit failed")):
             self.assertEqual(self.compare(max_new_trials=1)["status"], "PARTIAL")
@@ -173,11 +202,32 @@ class TestCompare(unittest.TestCase):
                 self.compare()
 
     def test_tpe_resume_matches_fresh(self):
-        with patch.object(five, "_predict", side_effect=uniform):
+        def varying(name, seed, params, columns, pool, val):
+            x = params.get("C", params.get("learning_rate", params.get("max_features")))
+            return np.tile([x, 1., 2.], (len(val), 1)) / (x + 3)
+
+        sampler = optuna.samplers.TPESampler
+        calls = []
+
+        class TracedTPE(sampler):
+            def _sample(self, study, trial, search_space, *args, **kwargs):
+                calls.append((study.study_name, trial.number, tuple(search_space)))
+                return super()._sample(study, trial, search_space, *args, **kwargs)
+
+        with patch.object(five, "_predict", side_effect=varying), patch.object(
+                optuna.samplers, "TPESampler", TracedTPE):
             self.compare(trials_per_model=15, max_new_trials=42)
             done = self.compare(trials_per_model=15)
+            resumed = calls.copy()
+            calls.clear()
             fresh = self.compare(trials_per_model=15, study_dir=_make_study_dir(self.root, "fresh"))
         self.assertEqual(done, fresh)
+        self.assertEqual(resumed, calls)
+        for name, model in done["models"].items():
+            self.assertGreater(len({t["loss"] for t in model["trials"]}), 1)
+            self.assertEqual({n for study, n, _ in calls if study.startswith(f"five_synthetic_{name}_")},
+                             set(range(10, 15)))
+        self.assertEqual({n for _, n, keys in calls if "num_leaves" in keys}, set(range(10, 15)))
         for trial in done["models"]["lightgbm"]["trials"]:
             params = trial["params"]
             self.assertLessEqual(params["num_leaves"], min(128, 2 ** params["max_depth"]))
@@ -304,3 +354,86 @@ class TestCompare(unittest.TestCase):
         self.assertEqual(report["status"], "COMPLETE")
         self.assertEqual(len(report["metrics"]), 6)
         self.assertEqual(report, five.run_compare(self.path, cfg))
+
+    def test_gbdt_candidate_errors_and_terminal_failure(self):
+        from lightgbm.basic import LightGBMError
+        from catboost import CatBoostError
+        from xgboost.core import XGBoostError
+
+        for name, error in zip(five.MODELS[2:], (LightGBMError, CatBoostError, XGBoostError)):
+            directory = _make_study_dir(self.root, name)
+            self.assertTrue(five._candidate_error(name, error("fit")))
+            self.assertFalse(five._candidate_error(name, sqlite3.OperationalError()))
+            self.assertFalse(five._candidate_error(name, MemoryError()))
+
+            def predict(model, *args):
+                if name == model and args[-1][0].prediction_date == self.dates[-20]:
+                    raise error("holdout failure")
+                return uniform(model, *args)
+
+            with self.subTest(name=name), patch.object(five, "_predict", side_effect=predict):
+                report = self.compare(study_dir=directory)
+                self.assertEqual(report["status"], "FAILED")
+                self.assertNotIn("metrics", report)
+                self.assertIn(name, report["error"])
+                self.assertIn("holdout failure", report["error"])
+                with patch.object(five, "_final") as final:
+                    self.assertEqual(report, self.compare(study_dir=directory))
+                    final.assert_not_called()
+
+    def test_final_interrupt_and_database_error(self):
+        for i, error in enumerate((KeyboardInterrupt, MemoryError, sqlite3.OperationalError)):
+            directory = _make_study_dir(self.root, f"interrupt{i}")
+
+            def predict(*args):
+                if args[-1][0].prediction_date == self.dates[-20]:
+                    raise error()
+                return uniform(*args)
+
+            with patch.object(five, "_predict", side_effect=predict):
+                with self.assertRaises(error):
+                    self.compare(study_dir=directory)
+            with patch.object(five, "_final") as final:
+                report = self.compare(study_dir=directory)
+                self.assertEqual(report["status"], "FAILED")
+                self.assertIn("interrupted", report["error"])
+                final.assert_not_called()
+
+    def test_inconsistent_final_markers(self):
+        for i, sql in enumerate((
+            "DELETE FROM study_user_attributes WHERE key='final_reserved'",
+            "UPDATE study_user_attributes SET value_json='null' WHERE key='final_reserved'",
+            "INSERT INTO study_user_attributes(study_id,key,value_json) "
+            "SELECT study_id,'final_failed','{}' FROM study_user_attributes WHERE key='final'",
+            "UPDATE study_user_attributes SET key='final_failed' WHERE key='final'",
+        )):
+            directory = _make_study_dir(self.root, f"markers{i}")
+            with patch.object(five, "_predict", side_effect=uniform):
+                self.compare(study_dir=directory)
+            with closing(sqlite3.connect(directory / five.search.DB_FILENAME)) as db:
+                db.execute(sql)
+                db.commit()
+            with patch.object(five, "_final") as final:
+                with self.assertRaisesRegex(ValueError, "invalid final"):
+                    self.compare(study_dir=directory)
+                final.assert_not_called()
+
+    def test_final_storage_failure(self):
+        write = optuna.Study.set_user_attr
+        for key in ("final_reserved", "final"):
+            directory = _make_study_dir(self.root, key)
+
+            def fail_write(study, attr, value):
+                if attr == key:
+                    raise sqlite3.OperationalError("write failed")
+                return write(study, attr, value)
+
+            with patch.object(five, "_predict", side_effect=uniform), patch.object(
+                    five, "_final", wraps=five._final) as final:
+                with patch.object(optuna.Study, "set_user_attr", fail_write):
+                    with self.assertRaisesRegex(sqlite3.OperationalError, "write failed"):
+                        self.compare(study_dir=directory)
+                self.assertEqual(final.call_count, int(key == "final"))
+                report = self.compare(study_dir=directory)
+                self.assertEqual(report["status"], "FAILED" if key == "final" else "COMPLETE")
+                self.assertEqual(final.call_count, 1)
