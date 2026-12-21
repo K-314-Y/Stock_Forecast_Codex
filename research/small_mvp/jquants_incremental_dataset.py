@@ -1164,6 +1164,7 @@ def load(
     *,
     codes: list[str],
     expected_sessions: list[str],
+    light: bool = False,
 ) -> list[dict[str, Any]]:
     """Load rows strictly from the latest cataloged version without ingesting new sources."""
     norm_codes = _normalize_codes_arg(codes)
@@ -1214,7 +1215,7 @@ def load(
         for code in norm_codes:
             for session in norm_sessions:
                 row = full_rows[(code, session)]
-                if row["AdjFactor"] != Decimal(1):
+                if light is not True and row["AdjFactor"] != Decimal(1):
                     raise DatasetValidationError("non_unit_adj_factor_rejected_in_load")
                 result.append(
                     {

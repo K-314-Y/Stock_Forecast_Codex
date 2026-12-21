@@ -1,6 +1,7 @@
 """Synthetic dates, file metadata and bars. No credentials or filesystem fixtures."""
 from dataclasses import FrozenInstanceError, replace
 from datetime import date, datetime, timezone
+from decimal import Decimal
 import socket
 from types import SimpleNamespace
 
@@ -124,7 +125,12 @@ def test_pre_append():
     row = dict(Code="12340", Date=TODAY.isoformat(), O=10, H=12, L=9, C=11,
                Vo=100, AdjFactor=1, ExRT=None)
     p.check_rows([row], "12340", (TODAY,))
-    for rows in ([], [row, row], [dict(row, AdjFactor=2)], [dict(row, Vo=0)],
+    for bad in (0, -1, None, Decimal("NaN"), Decimal("Infinity"), 10**31, Decimal("1e-31")):
+        with pytest.raises(DatasetValidationError):
+            p.check_rows([dict(row, AdjFactor=bad)], "12340", (TODAY,))
+    missing = row.copy()
+    del missing["AdjFactor"]
+    for rows in ([], [row, row], [missing], [dict(row, Vo=0)], [dict(row, Vo=-1)],
                  [dict(row, C=None)], [dict(row, H=9)], [dict(row, AdjFactor=True)]):
         with pytest.raises((ValueError, DatasetValidationError)):
             p.check_rows(rows, "12340", (TODAY,))

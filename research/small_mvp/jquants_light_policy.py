@@ -109,8 +109,8 @@ def check_rows(rows, code: str, days: tuple[date, ...]) -> None:
         raise ValueError("empty calendar")
     for row in rows:
         _parse_bar_row(row, expected_code=code, allowed_sessions=remaining)
-        if row["AdjFactor"] != 1 or row["Vo"] <= 0:
-            raise ValueError("adjustment or volume requires review")
+        if row["Vo"] <= 0:
+            raise ValueError("positive volume required")
         remaining.remove(row["Date"])
     if remaining:
         raise ValueError("missing sessions")

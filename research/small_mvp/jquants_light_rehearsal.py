@@ -174,7 +174,7 @@ def rehearse(account, requested, rows, clock):
         days = tuple(d for i in range((end-first).days+1)
                      if (d := first+i*policy.DAY).weekday() < 5)
         sessions = [str(d) for d in days]
-        policy.check_rows(rows, CODE, days)
+        policy.check_rows(loop.catalog._loads_strict_json(source, parse_float_decimal=True), CODE, days)
         require([r["Date"] for r in rows] == sessions)
         split = policy.split(days, pinned=pinned, requested=requested,
                              free_label_end=pinned.floor, previous_light_end=last)
@@ -214,14 +214,14 @@ def rehearse(account, requested, rows, clock):
         saved = loop.read(raw, name)
         stored = loop.catalog._loads_strict_json(loop.read(catalog, name))
         require(saved == source and encode(stored) == manifest and stored["sha"] == digest(saved))
-        bars = {(r["Date"], CODE): r for r in loop.catalog._loads_strict_json(saved)}
+        bars = {(r["Date"], CODE): r for r in loop.catalog._loads_strict_json(saved, parse_float_decimal=True)}
         inputs = days, stored["sessions"], [CODE], bars
-        fits = loop.prepare(parts, *inputs, feature_end=_feature_end)
+        fits = loop.prepare(parts, *inputs, feature_end=_feature_end, light=True)
         require(fits is not None)
         append("RESERVED")
         check()
         require(_history(account, fds, pending=True)[0] == head)
-        result = loop.evaluate(fits, *inputs, champion, feature_end=_feature_end)
+        result = loop.evaluate(fits, *inputs, champion, feature_end=_feature_end, light=True)
         require(_history(account, fds, pending=True)[0] == head)
         append("COMPLETED", result=result)
         check()

@@ -121,7 +121,7 @@ def rehearse(account, *, client, clock, calendar, expected_sessions):
                 days = snap["expected_sessions"]
                 require((date.fromisoformat(days[-1]) - date.fromisoformat(days[0])).days < 730)
                 require(set(snap["files"]) == {c + ".json" for c in codes})
-                require(all(r["AdjFactor"] == 1 and r["Vo"] > 0 for r in snap["rows"].values()))
+                require(all(r["AdjFactor"] > 0 and r["Vo"] > 0 for r in snap["rows"].values()))
                 return days
 
             for name in names:
@@ -148,7 +148,7 @@ def rehearse(account, *, client, clock, calendar, expected_sessions):
         authorize(now)
         result = dataset.update(raw, **scope)
         authorize(now)
-        rows = dataset.load(raw, **scope)
+        rows = dataset.load(raw, light=True, **scope)
         return dict(fixture.NOTICE, profile=PROFILE, available_at=None,
                     plan=plan, result=result, rows=rows)
 
