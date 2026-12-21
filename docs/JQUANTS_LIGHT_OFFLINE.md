@@ -11,7 +11,7 @@ TMPDIR=/tmp OPENBLAS_NUM_THREADS=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -B -m
 ```
 
 1. `plan` にタイムゾーン付き日時を渡す。JST 06:00 前は前々日、以後は前日まで。土日なら金曜日まで戻す。開始は当日の5年前の応当日（2月29日がなければ3月1日）から14暦日後。両端込み730日以下、最大4 rpm。既存の `jquants_auto_acquisition.missing_chunks` も日差730超で分割する。将来は各区間内で欠損を抽出し、実行ごとの件数制限とページ単位の速度制御を別途設ける。
-2. 合成テストでは平日を架空の営業日とし、区間ごとに FakeClient で `jquants_history_collector.fetch_code` を呼ぶ。実運用には検証済み取引カレンダーが必要。全銘柄について保存前に `check_rows` で既存形式、欠落、重複、調整係数1、正の出来高を確認する。失敗時は全体を保留し、補正しない。
+2. 合成テストでは平日を架空の営業日とし、区間ごとに FakeClient で `jquants_history_collector.fetch_code` を呼ぶ。実運用には検証済み取引カレンダーが必要。全銘柄について保存前に `check_rows` で既存形式、欠落、重複、正の有限な調整係数、正の出来高を確認する。失敗時は全体を保留し、補正しない。
 3. `split` の pinned は設定と独立した固定記録を想定。全 Free 評価の最大 label_end 以上を固定し、初回はそれより後の直近20件、次回は前回 Light label_end より後の先頭20件を使う。特徴量は予測日前の20営業日、ラベルは翌営業日。内外とも学習ラベルは評価開始日未満。件数不足の None は HELD。過去の受信時刻は不明で、PIT_UNVERIFIED / NO_OFFICIAL_PROMOTION。Free 評価の正式採用への転用は禁止。
 
 ## Stage2 合成専用の保存と比較
@@ -149,7 +149,7 @@ cli=(python -B -m research.small_mvp.jquants_light_cli)
 
 - 初回の plan だけ external_seal=None。無通信・書込なし。windowsは取得可能期間の概算で既取得分を含む。JST06時前は前々日、以降は前日まで。5年前の応当日＋14日から両端込み最大730暦日。floor、free_head、設定・ソース・パスと実体・暦・評価規則を含むanchorの照合後、sealを同一UIDで巻き戻せない管理者台帳に保存する。
 - init にそのsealを渡し、一度だけhomeの拡張属性にnoticeを固定する。以後planも最新の外部sealが必須。旧journalはO_RDONLYと共有flockで毎回全件検証する。完了済み評価なし、未完了予約、STOP、欠番、未移行の旧式のみの履歴、head不一致は停止。評価floorは完了済み最大label_end。設定・契約更新・暦延長・コード変更・Free更新でも自動再初期化しない。更新時は別途レビューした移行手順が必要。新homeでやり直さない。
-- acquire は明示的に接続関数を渡した場合のみ。親・home・journalを非待機排他し、datasetのロック下で残りの先頭を検証。窓外なら短縮せず停止。公式暦の未取得区間を再照合し、日足を全銘柄分検証して区間単位で原子的に追加する。DailyConnectionは開始時15秒待機、4rpm、試行1回。待機後も認可を再確認する。失敗時は完成区間を残す。銘柄ごとの上場期間・IPO・休止・欠損・分割等で5年分の完全取得は保証しない。欠損、非1調整係数、価格・出来高ゼロなどを補完しない。取得済みの既存形式catalogから直接learnも可能。acquireによる続きの取得にはStage3のLight命名規則が必要。
+- acquire は明示的に接続関数を渡した場合のみ。親・home・journalを非待機排他し、datasetのロック下で残りの先頭を検証。窓外なら短縮せず停止。公式暦の未取得区間を再照合し、日足を全銘柄分検証して区間単位で原子的に追加する。DailyConnectionは開始時15秒待機、4rpm、試行1回。待機後も認可を再確認する。失敗時は完成区間を残す。銘柄ごとの上場期間・IPO・休止・欠損・分割等で5年分の完全取得は保証しない。欠損、不正な調整係数、価格・出来高ゼロは取得を拒否する。取得済みの既存形式catalogから直接learnも可能。acquireによる続きの取得にはStage3のLight命名規則が必要。
 - learn は無通信。既存snapshotで履歴prefixと版を検証し、予測日前20営業日の特徴量と翌営業日ラベルを使用。内外の学習label_endは評価開始未満。初回はFreeのfloorより後の直近20予測日、次は前回Lightのlabel_endより後の先頭20日。不足はHELD。同一版はNOOP。prepare後、RESERVEDを永続化してからevaluateしCOMPLETEDを追記する。既存Freeの85日とNOTICEは省略時のまま。四つのqualificationフラグはfalse、available_atはnull。PIT_UNVERIFIED / NO_OFFICIAL_PROMOTION。正式予測、Freeze、Outcomeや学習資格への転用不可。
 - 成功ごとに返却されたseal、head、anchor、floor、free_headを外部台帳に追記し、次回はその最新値を渡す。sealはanchorとLight journal headのハッシュで、未評価のraw/catalog自体を外部封印しない。書込後の異常終了、台帳更新失敗、STOPPED、予約残り、履歴不一致では停止し、独立に監査する。ファイル削除、seal取り直し、再評価は禁止。
 
@@ -172,3 +172,11 @@ cli=(python -B -m research.small_mvp.jquants_light_cli)
 既存optuna-venvとローカルキャッシュのpytestで出力捕捉あり。CLI単独56件合格（exit 0）、上記の全対象381件＋155サブテスト合格（exit 0）。4 unitの異常、実行中の状態変化、契約未確認時のFree参照拒否、合成pilot、receipt公開競合と異常終了後の停止を検証した。checkもsystemctl stubのみ。実機での停止状態や起動可否は判定していない。
 
 独立再試験では待機モックの全体への影響を検出し、モジュール内sleepのみを差し替えるよう修正。評価条件は維持し、同一381件＋155サブテストを2回連続で合格。Carbon実機でcheck=BLOCKED（exit 2）、両Free timerはactive。契約変更、実API通信、稼働設定変更なし。
+
+## Light の20営業日窓内調整（初期化前の変更）
+
+[J-Quants の調整係数仕様](https://jpx-jquants.com/ja/spec/eq-bars-daily/adj) に従い、Light の取得・再読込では分割、併合、ライツ等の正の有限な AdjFactor を保持する。銘柄ごとに検証済み営業日を全件要求する。権利落ち日を含む欠落、重複、桁制約違反、不整合な OHLC、係数や出来高の欠損・非正値は対象区間を拒否する。行の除外や穴埋めは行わず、再開時も完成済み区間を検証する。
+
+early・train・inner・outer の各標本で、予測日前の20営業日の末日を基準にする。各行より後の窓内係数だけを掛け合わせ、その積で raw O/H/L/C を乗算し、raw Vo を除算する。権利落ち日の自身には適用せず、窓初日の係数はどの行にも作用しない。取得区間をまたいでも同じ規則を使う。計算は Fraction で行い、特徴量が完成してから float に変換する。配信済みの調整後価格・出来高、予測日以降の係数や価格は特徴量に使わない。ラベルは従来どおりラベル日当日の raw O/C で決める。
+
+保存値、履歴ハッシュの計算方法、journal 形式、Free の非単位係数拒否を維持する。Light は変更後のソースで新規初期化し、旧 anchor を引き継がない。提供履歴には遡及改訂の可能性があり、当時入手可能だった値の再現は保証できない。PIT 未検証、学習資格なし、正式採用なし。合成データでの比較のみで、実 API と実データでの学習精度は未確認。

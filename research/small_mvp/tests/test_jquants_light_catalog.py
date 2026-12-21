@@ -86,7 +86,7 @@ def test_retry(fault):
         elif fault == "missing":
             body["data"].clear()
         else:
-            body["data"][0].update(dict(factor={"AdjFactor": .5}, zero={"Vo": 0},
+            body["data"][0].update(dict(factor={"AdjFactor": 0}, zero={"Vo": 0},
                                         price={"H": 1}, string={"C": "105"})[fault])
         with pytest.raises((ValueError, light.dataset.DatasetError)):
             run(a, pages)
@@ -232,3 +232,20 @@ def test_raw_lock_and_free_exclusions():
         for path in (a.root.parent, a.root, raw, raw/"child"):
             with patch.object(light.collector, "BASE", path), pytest.raises(ValueError):
                 run(a, [])
+
+
+def test_split_raw_chain():
+    with account() as a:
+        pages = script(DAYS[:2]) + script(DAYS[2:])
+        pages[-1][1]["data"][0]["AdjFactor"] = .5
+        out = run(a, pages)
+        assert out["result"]["has_non_unit_adj_factor"]
+        assert not out["training_eligible"]
+        split = out["rows"][-1]
+        assert split["AdjFactor"] == Decimal(".5") and not split["pit_verified"]
+        assert run(a, [])["rows"] == out["rows"]
+        more = ["2025-05-08"]
+        updated = run(a, script(more), NOW+p.DAY, DAYS+more)
+        assert updated["result"]["version"] == 2 and split in updated["rows"]
+        with pytest.raises(light.dataset.DatasetValidationError, match="non_unit_adj_factor"):
+            light.dataset.load(a.root/"dataset", codes=CODES, expected_sessions=DAYS+more)

@@ -309,3 +309,68 @@ def test_clock_reversal(setup):
     with pytest.raises(ValueError):
         run(home, "acquire", seal, connect=light.daily_connection, clock=lambda: next(ticks))
     light.bridge.auto.load_env.assert_not_called()
+
+
+def test_five_year_adjusted_resume(setup):
+    from decimal import Decimal
+
+    home, old, cfg = setup
+    before = files(old)
+    start = light.policy.rolling_floor(NOW.date())
+    stop = NOW.date() - light.policy.DAY
+    days = [start + i*light.policy.DAY for i in range((stop-start).days+1)]
+    calendar = cfg["calendar"]
+    calendar.update({"from": str(start), "to": str(stop)}, days=[
+        dict(Date=str(d), HolDiv=str(int(d.weekday() < 5 and i % 31 != 0)))
+        for i, d in enumerate(days)])
+    sessions = [r["Date"] for r in calendar["days"] if r["HolDiv"] == "1"]
+    assert 1240 <= len(sessions) <= 1270
+    save(home, cfg)
+    seal = init(home)
+    calls = []
+    client = fake_client(cfg, calls)
+    page = client._page
+    boundary = next(s for s in sessions if loop.day(s) >= start + 730*light.policy.DAY)
+    events = {boundary: .5, sessions[-50]: 3, sessions[-12]: .04}
+    fault = "missing"
+
+    def adjusted(params, **kw):
+        body, receipt = page(params, **kw)
+        if params.get("code") == CODES[0]:
+            for row in body["data"]:
+                row["AdjFactor"] = events.get(row["Date"], 1)
+                if row["Date"] == boundary and fault:
+                    if fault == "missing":
+                        body["data"].remove(row)
+                        break
+                    row["Vo"] = 0
+        return body, receipt
+
+    client._page = adjusted
+    root = home/"dataset"
+    for fault, error in [("missing", light.bridge.collector.CollectionError), ("zero", ValueError)]:
+        with pytest.raises(error):
+            run(home, "acquire", seal, connect=lambda _: client)
+        assert len(list(root.glob("jquants_history_light_*"))) == 1
+    fault = None
+    run(home, "acquire", seal, connect=lambda _: client)
+    assert len(list(root.glob("jquants_history_light_*"))) == 3
+    scope = dict(codes=CODES, contract_sessions=sessions)
+    with pytest.raises(ValueError):
+        loop.snapshot(root, scope, {}, through=stop)
+    codes, dates, bars, meta = loop.snapshot(root, scope, {}, through=stop, light=True)
+    assert dates == sessions
+    raw = bars[boundary, codes[0]]
+    assert (raw["O"], raw["Vo"], raw["AdjFactor"]) == tuple(map(Decimal, ("100.1", "101.5", ".5")))
+    assert bars[sessions[-12], codes[0]]["AdjFactor"] == Decimal(".04")
+    i = dates.index(boundary)+1
+    x, _ = loop.dataset([i], tuple(map(loop.day, dates)), dates, codes, bars, light._before, light=True)
+    assert x[0, 0] == 2*x[1, 0] and x[0, 4] == 20/39 and x[1, 4] == 1
+    done = run(home, "learn", seal)
+    assert done["status"] == "COMPLETED"
+    row = record(home/"journal", 2)
+    assert row["history"] == meta["history"] and row["sha"] == meta["sha"]
+    assert len(row["trials"]) == 8 and len(row["baseline"]["daily_loss"]) == 20
+    assert run(home, "acquire", done["seal"], connect=lambda _: client)["status"] == "NO_OP"
+    assert run(home, "learn", done["seal"])["status"] == "NOOP"
+    assert files(old) == before

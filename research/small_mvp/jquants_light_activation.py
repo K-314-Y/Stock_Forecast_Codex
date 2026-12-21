@@ -95,7 +95,7 @@ def _hash(obj):
 
 
 def _source():
-    modules = (loop, policy, bridge, catalog, bridge.auto, bridge.collector,
+    modules = (loop, policy, bridge, bridge.fixture, catalog, bridge.auto, bridge.collector,
                sys.modules[loop.compute_fixed_label.__module__],
                sys.modules[bridge.auto.fetch_calendar.__module__],
                sys.modules["research.scanner.jquants_v2_connection"],
@@ -208,7 +208,7 @@ def run(home, action, *, clock, system, seal=None, connect=None, admin=None):
         if action == "acquire":
             _storage(data)
             if last:
-                loop.snapshot(root, scope, last, through=through)
+                loop.snapshot(root, scope, last, through=through, light=True)
             if admin is not None:
                 require(os.environ.get("JQUANTS_API_KEY", "").strip())
             status = _acquire(root, data, cfg, sessions, now, through, verify, connect)
@@ -223,7 +223,7 @@ def run(home, action, *, clock, system, seal=None, connect=None, admin=None):
 
         try:
             _storage(data)
-            codes, dates, bars, meta = loop.snapshot(root, scope, last, through=through)
+            codes, dates, bars, meta = loop.snapshot(root, scope, last, through=through, light=True)
         except loop.RetryLater:
             raise
         except Exception as exc:
@@ -243,7 +243,7 @@ def run(home, action, *, clock, system, seal=None, connect=None, admin=None):
             index = {d: i for i, d in enumerate(days)}
             groups = tuple([index[s.prediction] for s in group] for group in
                            (split.early, split.inner, split.train, split.outer))
-            parts = loop.prepare(groups, days, dates, codes, bars, feature_end=_before)
+            parts = loop.prepare(groups, days, dates, codes, bars, feature_end=_before, light=True)
         if not parts:
             publish("HELD", **meta, champion=champion, viewed=last.get("viewed"),
                     reason="TRAINING_DATA_INVALID" if split else "INSUFFICIENT_HISTORY")
@@ -251,7 +251,7 @@ def run(home, action, *, clock, system, seal=None, connect=None, admin=None):
         outer = parts[-1]
         meta.update(start=dates[outer[0]], viewed=dates[outer[-1]], label_end=dates[outer[-1]+1])
         publish("RESERVED", **meta, champion=champion)
-        scores = loop.evaluate(parts, days, dates, codes, bars, champion, feature_end=_before)
+        scores = loop.evaluate(parts, days, dates, codes, bars, champion, feature_end=_before, light=True)
         publish("COMPLETED", **meta, **scores)
         return result("COMPLETED")
 
@@ -296,7 +296,7 @@ def _acquire(root, data, cfg, sessions, now, through, verify, connect):
             days = snap["expected_sessions"]
             require((day(days[-1]) - day(days[0])).days < 730)
             require(set(snap["files"]) == {c + ".json" for c in codes})
-            require(all(r["AdjFactor"] == 1 and r["Vo"] > 0 for r in snap["rows"].values()))
+            require(all(r["AdjFactor"] > 0 and r["Vo"] > 0 for r in snap["rows"].values()))
             return days
 
         seen = []
@@ -341,5 +341,5 @@ def _acquire(root, data, cfg, sessions, now, through, verify, connect):
     verify()
     result = catalog.update(root, **scope)
     verify()
-    catalog.load(root, **scope)
+    catalog.load(root, light=True, **scope)
     return result["status"]

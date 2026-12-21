@@ -113,7 +113,7 @@ def test_account_lock_and_independent_floor(account):
         os.close(fd)
 
 
-@pytest.mark.parametrize("change", [None, {"Vo": 0}, {"AdjFactor": 2}, {"C": None}])
+@pytest.mark.parametrize("change", [None, {"Vo": 0}, {"AdjFactor": -2}, {"AdjFactor": None}, {"AdjFactor": 0}, {"C": None}])
 def test_bad_input(account, change):
     rows = fake()
     if change:
@@ -184,3 +184,48 @@ def test_feature_window():
     bars = {(s, r.CODE): dict(ROW, C=100+i) for i, s in enumerate(sessions)}
     x, _ = r.loop.dataset([30], DAYS, sessions, [r.CODE], bars, r._feature_end)
     assert x[0, 0] == 129/110
+
+
+def test_exact_light_window():
+    from decimal import Decimal, localcontext
+    from fractions import Fraction
+
+    rows = [dict(ROW, Vo=1) for _ in range(20)]
+    for i, factor in [(0, 7), (4, Decimal(".04")), (8, Decimal(".5")), (10, 2), (19, 3)]:
+        rows[i]["AdjFactor"] = factor
+    before = [row.copy() for row in rows]
+    with localcontext() as ctx:
+        ctx.prec = 3
+        adjusted = r.loop._light_window(rows)
+    assert rows == before
+    for i, scale in enumerate([Fraction(3, 25)]*4 + [3]*4 + [6]*2 + [3]*9 + [1]):
+        for field in ("O", "H", "L", "C"):
+            assert adjusted[i][field] == ROW[field]*scale
+        assert adjusted[i]["Vo"] == Fraction(1, scale)
+
+
+def test_light_features_and_future():
+    from decimal import Decimal
+
+    sessions = list(map(str, DAYS))
+    bars = {(s, r.CODE): dict(ROW, Vo=Decimal("1.5")) for s in sessions}
+    args = [30], DAYS, sessions, [r.CODE], bars, r._feature_end
+    x, y = r.loop.dataset(*args, light=True)
+    free_x, free_y = r.loop.dataset(*args)
+    assert (x == free_x).all() and (y == free_y).all()
+    bars[sessions[29], r.CODE]["AdjFactor"] = Decimal(".5")
+    with pytest.raises(ValueError):
+        r.loop.dataset(*args)
+    x, y = r.loop.dataset(*args, light=True)
+    assert x.tolist() == [[2, 2, 105/100, 110/90, 20/39]]
+    for i in (30, 31, 32):
+        bars[sessions[i], r.CODE].update(AdjFactor=3, O=105, C=95, Vo=300)
+    later, changed = r.loop.dataset(*args, light=True)
+    assert (later == x).all() and changed.item() == 0 and y.item() == 2
+
+
+def test_fractional_rehearsal(account):
+    rows = fake()
+    rows[60]["AdjFactor"] = .5
+    assert run(account, rows[:100]) == "COMPLETED"
+    assert run(account, rows) == "COMPLETED"

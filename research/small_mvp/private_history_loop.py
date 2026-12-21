@@ -11,6 +11,7 @@ from bisect import bisect_right
 from contextlib import ExitStack
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
@@ -208,7 +209,7 @@ def unqualified(item):
             and item.get("available_at") is None)
 
 
-def validate(rows, codes, sessions, last):
+def validate(rows, codes, sessions, last, *, light=False):
     require(len(rows) == len(codes) * len(sessions))
     allowed = set(sessions)
     bars = {}
@@ -218,7 +219,7 @@ def validate(rows, codes, sessions, last):
         require(code in codes and (session, code) not in bars)
         bar = catalog._parse_bar_row({k: row[k] for k in catalog.EXACT_ROW_KEYS},
                                      expected_code=code, allowed_sessions=allowed)
-        require(bar["AdjFactor"] == 1 and bar["Vo"] > 0)
+        require((light is True or bar["AdjFactor"] == 1) and bar["Vo"] > 0)
         bars[session, code] = bar
 
     history = hashlib.sha256()
@@ -235,7 +236,7 @@ def validate(rows, codes, sessions, last):
     return bars, history.hexdigest()
 
 
-def snapshot(root, cfg, last, anchor_stack=None, *, through=None):
+def snapshot(root, cfg, last, anchor_stack=None, *, through=None, light=False):
     codes = catalog._normalize_codes_arg(cfg["codes"])
     calendar = cfg["contract_sessions"]
     require(calendar == catalog._normalize_sessions_arg(calendar))
@@ -255,7 +256,7 @@ def snapshot(root, cfg, last, anchor_stack=None, *, through=None):
         require(record is not None)
         state = record["state"]
         unqualified(state)
-        require(state["available_at"] is None and state["has_non_unit_adj_factor"] is False)
+        require(state["available_at"] is None and (light is True or state["has_non_unit_adj_factor"] is False))
         sessions = state["expected_sessions"]
         n = len(sessions)
         require(n and sessions == calendar[:n] and day(sessions[-1]) <= (today() if through is None else through))
@@ -274,11 +275,12 @@ def snapshot(root, cfg, last, anchor_stack=None, *, through=None):
             finally:
                 os.close(versions)
             require(version != last["version"] or sha == last["sha"])
-        rows = catalog.load(root, codes=codes, expected_sessions=sessions)
+        rows = catalog.load(root, codes=codes, expected_sessions=sessions, light=light)
         require(os.path.samestat(before, root.stat()))
         after = catalog._read_and_validate_version_chain(fd)
         require((after["version"], after["version_sha256"]) == (version, sha))
-    bars, history = validate(rows, codes, sessions, last)
+    bars, history = validate(rows, codes, sessions, last, light=light)
+    require(state["has_non_unit_adj_factor"] is any(b["AdjFactor"] != 1 for b in bars.values()))
     if version == last.get("version"):
         require(n == last["count"] and history == last["history"])
     return codes, sessions, bars, dict(version=version, sha=sha, count=n, history=history)
@@ -306,19 +308,44 @@ def split(days, viewed):
     return (early, inner, train, outer) if len(early) >= BLOCK else None
 
 
-def dataset(indices, days, sessions, codes, bars, feature_end=cutoff):
+def _light_window(window):
+    """Rebase validated raw bars to the last session, without mutating history."""
+    require(len(window) == 20)
+    scale = Fraction(1)
+    adjusted = []
+    for bar in reversed(window):
+        factor = Fraction(bar["AdjFactor"])
+        require(factor > 0 and bar["Vo"] > 0)
+        row = {key: Fraction(bar[key]) * scale for key in ("O", "H", "L", "C")}
+        row["Vo"] = Fraction(bar["Vo"]) / scale
+        adjusted.append(row)
+        # The ex-date itself is already on the new basis.
+        scale *= factor
+    return adjusted[::-1]
+
+
+def dataset(indices, days, sessions, codes, bars, feature_end=cutoff, light=False):
     x, y = [], []
     for i in indices:
         end = feature_end(days, i)
+        if light is True:
+            require(20 <= end <= i)
         for code in codes:
             window = [bars[s, code] for s in sessions[end-20:end]]
+            if light is True:
+                window = _light_window(window)
+            else:
+                require(all(b.get("AdjFactor", 1) == 1 for b in window))
             first, latest = window[0], window[-1]
             x.append([latest["C"]/first["C"], latest["C"]/window[-6]["C"],
                       latest["C"]/latest["O"], latest["H"]/latest["L"],
                       latest["Vo"]*20/sum(b["Vo"] for b in window)])
             label = bars[sessions[i+1], code]
             y.append(FIXED_CLASSES.index(compute_fixed_label(float(label["O"]), float(label["C"]))))
-    return np.asarray(x, dtype=float), np.asarray(y)
+    features = np.asarray(x, dtype=float)
+    if light is True:
+        require(np.isfinite(features).all() and (features > 0).all())
+    return features, np.asarray(y)
 
 
 def probabilities(params, train, x):
@@ -396,13 +423,13 @@ def improves(candidate, base):
             and candidate["balanced_accuracy"] >= base["balanced_accuracy"])
 
 
-def prepare(parts, days, sessions, codes, bars, *, feature_end=cutoff):
+def prepare(parts, days, sessions, codes, bars, *, feature_end=cutoff, light=False):
     early, inner, train, outer = parts
     fits = []
     for indices in (early, train):
         try:
             with np.errstate(all="raise"):
-                x, y = dataset(indices, days, sessions, codes, bars, feature_end)
+                x, y = dataset(indices, days, sessions, codes, bars, feature_end, light)
         except (FloatingPointError, OverflowError):
             return None
         if not (np.isfinite(x).all() and np.isfinite(y).all() and set(y) == {0, 1, 2}):
@@ -411,10 +438,10 @@ def prepare(parts, days, sessions, codes, bars, *, feature_end=cutoff):
     return fits[0], inner, fits[1], outer
 
 
-def evaluate(parts, days, sessions, codes, bars, champion, *, feature_end=cutoff):
+def evaluate(parts, days, sessions, codes, bars, champion, *, feature_end=cutoff, light=False):
     early, inner, fit, outer = parts
-    candidate, trials = select(early, dataset(inner, days, sessions, codes, bars, feature_end))
-    x, y = dataset(outer, days, sessions, codes, bars, feature_end)
+    candidate, trials = select(early, dataset(inner, days, sessions, codes, bars, feature_end, light))
+    x, y = dataset(outer, days, sessions, codes, bars, feature_end, light)
     prior = np.bincount(fit[1], minlength=3) / len(fit[1])
     frequency = score(y, np.tile(prior, (len(y), 1)))
     base = candidate_score(champion, fit, x, y)
