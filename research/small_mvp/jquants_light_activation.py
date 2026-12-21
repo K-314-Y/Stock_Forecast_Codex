@@ -16,6 +16,7 @@ from .private_history_loop import catalog, day, digest, encode, read, require
 PROFILE = "LIGHT_PRIVATE_V1"
 ANCHOR = "user.v10_light_anchor"
 STOPPED = ("disabled", "inactive", "inactive")
+MODERN_KEYS = {"config_sha", "calendar_sha", "calendar_count", "recorded_at_jst"}
 FIELDS = {"profile", "codes", "calendar", "free_journal", "contract", "approved"}
 
 
@@ -55,17 +56,22 @@ def _history(fd, notice, floor=None, clock=None):
 
     def inspect(row):
         nonlocal end, stamp
-        catalog._validate_sha256_str(row["config_sha"])
-        recorded = datetime.fromisoformat(row["recorded_at_jst"])
-        require(recorded.utcoffset() == loop.JST.utcoffset(None))
-        require(stamp is None or recorded >= stamp)
-        if floor is not None:
-            require(row["config_sha"] == notice["config_sha"]
-                    and row["calendar_sha"] == notice["calendar_sha"])
-            require(row["status"] != "ANCHORED")
-            if row["status"] in ("RESERVED", "COMPLETED"):
-                require(row["count"] >= 21)
-        stamp = recorded
+        present = MODERN_KEYS & row.keys()
+        if present:
+            require(present == MODERN_KEYS and isinstance(row["recorded_at_jst"], str))
+            catalog._validate_sha256_str(row["config_sha"])
+            recorded = datetime.fromisoformat(row["recorded_at_jst"])
+            require(recorded.utcoffset() == loop.JST.utcoffset(None))
+            require(stamp is None or recorded >= stamp)
+            if floor is not None:
+                require(row["config_sha"] == notice["config_sha"]
+                        and row["calendar_sha"] == notice["calendar_sha"])
+                require(row["status"] != "ANCHORED")
+                if row["status"] in ("RESERVED", "COMPLETED"):
+                    require(row["count"] >= 21)
+            stamp = recorded
+        else:
+            require(floor is None and stamp is None)
         if row["status"] == "RESERVED" and end:
             # Adjacent Free blocks can share the boundary session.
             require(row["start"] > end if floor else row["start"] >= end)
@@ -76,6 +82,7 @@ def _history(fd, notice, floor=None, clock=None):
             require("label_end" not in row)
 
     last, append, check = loop.journal(fd, notice=notice, audit_row=inspect, clock=clock)
+    require(not last or stamp is not None)
     require(not last or last["status"] in ("HELD", "COMPLETED", "ANCHORED"))
     head = os.getxattr(fd, loop.HEAD).decode() if last else None
     return last, append, check, end, head, stamp
