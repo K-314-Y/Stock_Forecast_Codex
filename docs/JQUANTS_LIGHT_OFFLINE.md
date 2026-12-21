@@ -65,11 +65,13 @@ Light の実 API 入口はない。Free timer 停止、実行中サービスな�
 |項目|条件|
 |---|---|
 |profile|LIGHT_PRIVATE_V1|
-|codes|昇順、重複なし、既存形式の銘柄コード1〜15件|
+|codes|昇順、重複なし、既存形式の銘柄コード（非空、固定件数上限なし）|
 |free_journal|旧Free journalの絶対パス|
 |approved|本人による切替承認の真偽値|
 |contract|confirmed_on（発効確認日を含む）、expires_on（期限日を含まない）はJSTのYYYY-MM-DD。confirmed、private_use、direct、exclusiveはすべて厳密なtrue|
 |calendar|事前に独立確認した公式暦。既存fetch_calendar形式のsource、retrieved_at、from、to、days。暦日ごとにDateとHolDivを連続収録し、将来の運用予定期間も含める。取得時刻は未来不可。署名や出典の真偽をオフラインでは証明できない|
+
+Lightで実際に扱える銘柄数は、メモリ、保存容量、毎分4リクエスト（4rpm）の取得速度、処理の完了期限に制約される。100銘柄の取得・再読込・学習試験は数百営業日の合成データを使用し、5年×100銘柄は未実測。
 
 ### 起動順序と保管
 

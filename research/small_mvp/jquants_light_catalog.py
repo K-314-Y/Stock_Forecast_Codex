@@ -49,7 +49,7 @@ def _paths(account):
 
 def _codes(codes):
     codes = dataset._normalize_codes_arg(codes)
-    require(len(codes) <= 15 and all(collector.TICKER.fullmatch(c) for c in codes))
+    require(all(collector.TICKER.fullmatch(c) for c in codes))
     return codes
 
 
