@@ -102,9 +102,17 @@ class Private(unittest.TestCase):
                              self.receipt.name, identity(self.dest), identity(self.db)[1:]])
         write(self.auth/study.ACCEPT, token.encode())
 
-    def go(self, limit=500):
+    def checkpoint(self):
         with ExitStack() as stack:
-            return study._session(stack, self.home, str(self.receipt), limit)
+            fd = light._open(stack, self.dest, study.fcntl.LOCK_SH)
+            return study._checkpoint(fd)
+
+    def go(self, limit=500, expected=None):
+        # Most fixtures exercise the inner invariants independently by supplying
+        # the current digest. The rollback tests use an independently kept value.
+        with ExitStack() as stack:
+            return study._session(stack, self.home, str(self.receipt), limit,
+                                  self.checkpoint() if expected is None else expected)
 
     def state(self):
         with closing(sqlite3.connect(self.db)) as db:
@@ -360,10 +368,10 @@ class Private(unittest.TestCase):
         self.fixture()
         with patch.object(cli, "system", side_effect=ValueError("SENSITIVE")), \
                 patch("builtins.print") as output:
-            self.assertEqual(study.main([str(self.home), str(self.receipt), "1"]), 2)
+            self.assertEqual(study.main([str(self.home), str(self.receipt), "1", self.checkpoint()]), 2)
             output.assert_called_once_with("BLOCKED")
         with patch("builtins.print") as output:
-            self.assertEqual(study.main([str(self.home), str(self.receipt), "0"]), 0)
+            self.assertEqual(study.main([str(self.home), str(self.receipt), "0", self.checkpoint()]), 0)
             self.assertEqual(json.loads(output.call_args.args[0])["status"], "PARTIAL")
         self.assertTrue(self.system.called)
 
@@ -373,3 +381,65 @@ class Private(unittest.TestCase):
                 side_effect=[ValueError("hidden")] + [dict(log_loss=1.)]*54):
             self.assertEqual(self.go()["status"], "FAILED")
             self.assertFalse((self.dest/study.RESERVED).exists())
+
+    def test_legacy_free_and_readonly_files(self):
+        base = self.owner/"legacy"
+        base.mkdir(mode=0o700)
+        self.free.rename(base/"old")
+        self.free = base/"old"
+        with patch.object(light.bridge.collector, "BASE", base):
+            self.fixture()
+            (self.auth/study.ACCEPT).chmod(0o400)
+            leaf = next(p for p in (self.home/"dataset").rglob("*") if p.is_file())
+            leaf.chmod(0o400)
+            self.assertEqual(self.go(0)["status"], "PARTIAL")
+
+    def test_untrusted_parent_and_collector_alias(self):
+        self.fixture()
+        self.owner.chmod(0o777)
+        try:
+            with self.assertRaises(ValueError):
+                self.go(0)
+        finally:
+            self.owner.chmod(0o700)
+        alias = self.owner/"collector-alias"
+        alias.symlink_to(self.free)
+        with patch.object(light.bridge.collector, "BASE", alias), self.assertRaises(ValueError):
+            self.go(0)
+
+    def test_external_checkpoint_rejects_rollback(self):
+        self.fixture()
+        initial = self.checkpoint()
+        with patch.object(study, "_score", return_value=dict(log_loss=1.)):
+            result = self.go(1, expected=initial)
+        kept = result["checkpoint_sha"]
+        self.assertNotEqual(initial, kept)
+        # Same inode but lost contents and markers: an independent retained
+        # checkpoint must stop before any dataset access or model fit.
+        write(self.db, b"")
+        (self.dest/study.STARTED).unlink()
+        with patch.object(loop, "snapshot", side_effect=AssertionError), self.assertRaises(ValueError):
+            self.go(1, expected=kept)
+
+    def test_invalid_probability_continues(self):
+        self.fixture()
+        with patch.object(study, "_score", side_effect=[
+                loop.InvalidProbability("hidden"), dict(log_loss=1.)]):
+            self.assertEqual(self.go(2)["attempted"], 2)
+        records = self.state()["records"]
+        self.assertIsNone(records[0]["loss"])
+        self.assertEqual(records[1]["loss"], 1.)
+
+    def test_fresh_missing_inner_does_not_spend_study(self):
+        self.fixture()
+        original = loop.dataset
+        def missing(indices, *args, **kw):
+            x, y = original(indices, *args, **kw)
+            if indices[0] == 59:
+                y[:] = 1
+            return x, y
+        before = self.checkpoint()
+        with patch.object(loop, "dataset", missing), self.assertRaises(ValueError):
+            self.go(1, expected=before)
+        self.assertEqual(self.checkpoint(), before)
+        self.assertEqual(set(os.listdir(self.dest)), {study.DB})

@@ -1,6 +1,8 @@
 """One retrospective comparison on the first sealed Light block. Linux CLI only."""
 from contextlib import ExitStack, closing
 import fcntl
+import hashlib
+import re
 import math
 import os
 from pathlib import Path
@@ -36,33 +38,93 @@ def _stopped():
     require("JQUANTS_API_KEY" not in os.environ)
 
 
-def _private_file(fd, name):
+def _private_file(fd, name, *, readonly=False):
     st = os.stat(name, dir_fd=fd, follow_symlinks=False)
-    require(st.st_mode == stat.S_IFREG | 0o600 and st.st_nlink == 1
-            and st.st_uid == os.geteuid())
+    modes = (0o400, 0o600) if readonly else (0o600,)
+    require(stat.S_ISREG(st.st_mode) and stat.S_IMODE(st.st_mode) in modes
+            and st.st_nlink == 1 and st.st_uid == os.geteuid())
     return st.st_dev, st.st_ino
+
+
+def _read_accept(fd):
+    inode = _private_file(fd, ACCEPT, readonly=True)
+    with os.fdopen(os.open(ACCEPT, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                           dir_fd=fd), "rb") as stream:
+        st = os.fstat(stream.fileno())
+        require((st.st_dev, st.st_ino) == inode and st.st_size == 64)
+        value = stream.read(65)
+    require(_private_file(fd, ACCEPT, readonly=True) == inode)
+    return value
+
+
+def _checkpoint(fd):
+    """Non-data digest for independent, append-only operator checkpoints."""
+    names = sorted(os.listdir(fd))
+    require(DB in names and set(names) <= {DB, STARTED, RESERVED})
+    entries = []
+    for name in names:
+        inode = _private_file(fd, name)
+        with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                               dir_fd=fd), "rb") as stream:
+            st = os.fstat(stream.fileno())
+            require((st.st_dev, st.st_ino) == inode)
+            sha = hashlib.file_digest(stream, "sha256").hexdigest()
+            after = os.fstat(stream.fileno())
+            require((st.st_size, st.st_mtime_ns, st.st_ctime_ns) ==
+                    (after.st_size, after.st_mtime_ns, after.st_ctime_ns))
+        require(_private_file(fd, name) == inode)
+        entries.append([name, list(inode), st.st_size, sha])
+    require(sorted(os.listdir(fd)) == names)
+    return _hash(entries)
+
+
+def _trusted_parents(path):
+    """Reject writable ancestors and same-device mount aliases."""
+    for parent in (path, *path.parents):
+        st = parent.lstat()
+        require(stat.S_ISDIR(st.st_mode) and st.st_uid in (0, os.geteuid()))
+        # A root-owned sticky temporary directory cannot rename another owner's
+        # private child. This also permits the isolated synthetic fixtures.
+        sticky_root = st.st_uid == 0 and bool(st.st_mode & stat.S_ISVTX)
+        require(not (st.st_mode & 0o022) or sticky_root)
+        if parent != Path("/") and _mount_change(parent):
+            require(st.st_dev != parent.parent.stat().st_dev)
+
+
+def _chain(path):
+    return {(p.stat().st_dev, p.stat().st_ino)
+            for p in (path, *path.parents) if p.exists()}
+
+
+def _overlap(a, b):
+    if a.is_relative_to(b) or b.is_relative_to(a):
+        return True
+    for first, second in ((a, b), (b, a)):
+        if first.exists():
+            st = first.stat()
+            if (st.st_dev, st.st_ino) in _chain(second):
+                return True
+    return False
 
 
 def _paths(home, free, ledger, study, authority):
     base = light.bridge.collector.BASE
+    require(base.is_absolute() and base.resolve(strict=False) == base
+            and all(not p.is_symlink() for p in (base, *base.parents)))
     for path in (home/"dataset", home/"journal"):
         require(not _mount_change(path))
     seen = []
-    for path in (base, home, free, ledger, study, authority):
+    for path in (home, free, ledger, study, authority):
+        loop.directory(path)
+        _trusted_parents(path)
         for other in seen:
-            require(not path.is_relative_to(other) and not other.is_relative_to(path))
+            require(not _overlap(path, other))
         seen.append(path)
-        # Reject nested bind mounts too, including aliases of descendants.
-        if path != base:
-            require(path.is_relative_to(study.parent))
-            loop.directory(path)
-            for parent in (path, *path.parents):
-                require(not (parent / ".git").is_symlink())
-                if (parent / ".git").exists():
-                    require(not any((parent / ".git").iterdir()))
-                if parent == study.parent:
-                    break
-                require(parent != Path("/") and not _mount_change(parent))
+        if path == free and path.is_relative_to(base) and path != base:
+            # Free journal may be a descendant of the legacy collector tree.
+            # Existing loop.directory and policy.check_paths still apply.
+            continue
+        require(not _overlap(base, path))
 
 
 def _mount_change(path):
@@ -86,7 +148,8 @@ def _inventory(fd):
             require(os.fstat(child).st_mode == stat.S_IFDIR | 0o700)
             for leaf in sorted(os.listdir(child)):
                 st = os.stat(leaf, dir_fd=child, follow_symlinks=False)
-                require(st.st_mode == stat.S_IFREG | 0o600)
+                catalog._check_file_stat(st)
+                require(st.st_nlink == 1)
                 result.append((name, leaf, st.st_dev, st.st_ino, st.st_size, st.st_ctime_ns))
         finally:
             os.close(child)
@@ -99,7 +162,7 @@ def _code():
         five.search.__file__, five.shared.__file__)])
 
 
-def _session(stack, home, receipt, limit):
+def _session(stack, home, receipt, limit, expected_checkpoint):
     _stopped()
     require(os.getuid() == os.geteuid())
     owner = Path(pwd.getpwuid(os.geteuid()).pw_dir)
@@ -157,7 +220,9 @@ def _session(stack, home, receipt, limit):
     db_id = _private_file(dest, DB)
     acceptance = _hash([digest(ledger.raw), ledger.identity, ledger.source.name,
                         identities[-1], db_id]).encode()
-    auth_id = _private_file(auth, ACCEPT)
+    auth_id = _private_file(auth, ACCEPT, readonly=True)
+    require(type(expected_checkpoint) is str and re.fullmatch(r"[0-9a-f]{64}", expected_checkpoint)
+            and _checkpoint(dest) == expected_checkpoint)
     code = _code()
 
     def gate():
@@ -168,7 +233,7 @@ def _session(stack, home, receipt, limit):
         require(read(base, "config.json") == raw and set(os.listdir(base)) ==
                 {"config.json", "dataset", "journal"})
         require("config.json" not in os.listdir(output))
-        require(_private_file(auth, ACCEPT) == auth_id and read(auth, ACCEPT) == acceptance)
+        require(_private_file(auth, ACCEPT, readonly=True) == auth_id and _read_accept(auth) == acceptance)
         require(_private_file(dest, DB) == db_id and set(os.listdir(dest)) <= {DB, STARTED, RESERVED})
         require(_code() == code)
         check_time()
@@ -198,6 +263,7 @@ def _session(stack, home, receipt, limit):
 
     def verify():
         gate()
+        _paths(home, free, ledger.directory, study, authority)
         require(os.getxattr(base, light.ANCHOR) == encode(notice) and light._source() == pin["source"])
         require(light._history(old, loop.NOTICE)[3:5] == (floor, evidence))
         require(light._history(output, notice, floor)[3:5] == (end, head))
@@ -227,7 +293,9 @@ def _session(stack, home, receipt, limit):
     def prepare():
         args = (days, dates, codes, bars)
         opts = dict(feature_end=light._before, light=True)
-        early, inner, train, test = loop.prepare(groups, *args, **opts)
+        parts = loop.prepare(groups, *args, **opts)
+        require(parts is not None)
+        early, inner, train, test = parts
         validation = loop.dataset(inner, *args, **opts)
         require(set(validation[1]) == {0, 1, 2})
         return early, validation, train, lambda: loop.dataset(test, *args, **opts)
@@ -235,7 +303,7 @@ def _session(stack, home, receipt, limit):
     with threadpool_limits(limits=1):
         result = _study(dest, plan, verify, prepare, limit)
     verify()
-    return result
+    return dict(result, checkpoint_sha=_checkpoint(dest))
 
 
 def _score(name, seed, params, fit, validation):
@@ -315,8 +383,11 @@ def _study(fd, plan, verify, prepare, limit):
     verify()
     fresh = os.stat(DB, dir_fd=fd, follow_symlinks=False).st_size == 0
     started = encode(dict(plan_sha=_hash(plan), label_end=plan["label_end"], **FLAGS))
+    prepared = None
     if fresh:
         require(set(os.listdir(fd)) == {DB})
+        prepared = prepare()
+        verify()
         cli.create(fd, STARTED, started)
     require(read(fd, STARTED) == started)
     uri = f"file:/proc/self/fd/{fd}/{DB}?mode=rw"
@@ -351,7 +422,7 @@ def _study(fd, plan, verify, prepare, limit):
                         and 0 <= metrics["balanced_accuracy"] <= 1 and metrics["log_loss"] >= 0)
             return dict(report, status="COMPLETE", metrics=state["metrics"])
 
-        early, inner, train, outer = prepare()
+        early, inner, train, outer = prepared if prepared is not None else prepare()
         for i in range(len(records), min(total, len(records) + limit)):
             verify()
             name = five.MODELS[i // BUDGET]
@@ -363,7 +434,7 @@ def _study(fd, plan, verify, prepare, limit):
             try:
                 loss = _score(name, seed, trial.params, early, inner)["log_loss"]
             except Exception as exc:
-                if not five._candidate_error(name, exc):
+                if not (isinstance(exc, ValueError) or five._candidate_error(name, exc)):
                     raise
                 loss = None
             verify()
@@ -406,7 +477,7 @@ def _study(fd, plan, verify, prepare, limit):
 def main(argv=None):
     mask = os.umask(0o077)
     try:
-        home, receipt, budget = sys.argv[1:] if argv is None else argv
+        home, receipt, budget, expected_checkpoint = sys.argv[1:] if argv is None else argv
         limit = int(budget)
         require(0 <= limit <= 500)
         with ExitStack() as stack:
@@ -419,7 +490,7 @@ def main(argv=None):
                 os.dup2(sink.fileno(), fd)
             stack.callback(sys.stdout.flush)
             stack.callback(sys.stderr.flush)
-            result = _session(stack, cli.absolute(home), receipt, limit)
+            result = _session(stack, cli.absolute(home), receipt, limit, expected_checkpoint)
     except (Exception, KeyboardInterrupt, SystemExit):
         print("BLOCKED")
         return 2
