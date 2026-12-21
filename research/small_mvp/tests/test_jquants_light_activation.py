@@ -406,3 +406,111 @@ def test_large_light_loop(setup, count):
     assert len(calls) == count + 1
     assert run(home, "learn", done["seal"])["status"] == "NOOP"
     assert files(old) == before
+
+
+METADATA = ("config_sha", "calendar_sha", "calendar_count", "recorded_at_jst")
+
+
+def legacy_row(row):
+    return {k: v for k, v in row.items() if k not in METADATA}
+
+
+def anchored_rows(old):
+    rows = [record(old, i) for i in range(1, 5)]
+    anchor = dict(rows[-1], status="ANCHORED")
+    del anchor["start"], anchor["label_end"]
+    return [*map(legacy_row, rows), legacy_row(dict(anchor, status="HELD")), anchor]
+
+
+def write_rows(path, rows):
+    for file in path.glob("[0-9]*.json"):
+        file.unlink()
+    previous = None
+    for i, row in enumerate(rows, 1):
+        raw = loop.encode(dict(row, previous=previous))
+        file = path/f"{i:08}.json"
+        file.write_bytes(raw)
+        file.chmod(0o600)
+        previous = loop.digest(raw)
+    os.setxattr(path, loop.HEAD, previous.encode())
+
+
+@pytest.mark.parametrize("modern_block", [False, True])
+def test_legacy_free_activation(setup, modern_block):
+    home, old, _ = setup
+    rows = anchored_rows(old)
+    if modern_block:
+        rows.extend(dict(rows[5], status=status, version=250, count=251,
+                         start=SESSIONS[240], viewed=SESSIONS[249], label_end=SESSIONS[250])
+                    for status in ("RESERVED", "COMPLETED"))
+        rows.append(dict(rows[5], status="HELD", version=250, count=251, viewed=SESSIONS[249]))
+    write_rows(old, rows)
+    before, head = files(old), os.getxattr(old, loop.HEAD)
+    index = 250 if modern_block else 240
+    add(home/"dataset", index+22)
+    plan = run(home)
+    ready = run(home, "init", plan["seal"])
+    done = run(home, "learn", ready["seal"])
+    assert done["status"] == "COMPLETED"
+    assert plan["floor"] == ready["floor"] == done["floor"] == SESSIONS[index]
+    assert record(home/"journal", 1)["start"] == SESSIONS[index+1] > done["floor"]
+    assert files(old) == before and os.getxattr(old, loop.HEAD) == head
+
+
+@pytest.mark.parametrize("fault", [*METADATA, "partial", "pair", "time_type",
+                                   "unanchored", "after",
+                                   "pending", "duplicate", "overlap", "reverse", "utc",
+                                   "future", "no_completion", "light", "append", "truncate"])
+def test_invalid_legacy_history(setup, fault):
+    home, old, _ = setup
+    rows = anchored_rows(old)
+    anchor = rows[-1]
+    held = dict(anchor, status="HELD")
+    seal = None
+    if fault in ("light", "append", "truncate"):
+        write_rows(old, rows + [held])
+        seal = init(home)
+        if fault == "light":
+            notice = loop.catalog._loads_strict_json(os.getxattr(home, light.ANCHOR))
+            write_rows(home/"journal", [dict(legacy_row(held), notice=notice, viewed=None)])
+        elif fault == "append":
+            rows.extend([held, held])
+    elif fault in METADATA:
+        del anchor[fault]
+    elif fault in ("partial", "pair"):
+        rows[0]["config_sha"] = anchor["config_sha"]
+        if fault == "pair":
+            rows[0]["recorded_at_jst"] = NOW.isoformat()
+    elif fault == "time_type":
+        anchor["recorded_at_jst"] = 1
+    elif fault == "unanchored":
+        rows.pop()
+    elif fault == "after":
+        rows.append(legacy_row(held))
+    elif fault == "pending":
+        rows.append(dict(anchor, status="RESERVED", start=SESSIONS[240],
+                         viewed=SESSIONS[241], label_end=SESSIONS[242]))
+    elif fault == "duplicate":
+        rows[2:4] = rows[:2]
+    elif fault == "overlap":
+        for row in rows[2:4]:
+            row["viewed"] = SESSIONS[235]
+        rows[4]["viewed"] = anchor["viewed"] = SESSIONS[235]
+        rows.extend(dict(anchor, status=status, start=SESSIONS[239], viewed=SESSIONS[242],
+                         label_end=SESSIONS[243]) for status in ("RESERVED", "COMPLETED"))
+    elif fault == "reverse":
+        rows.append(dict(held, recorded_at_jst=NOW.replace(hour=5).isoformat()))
+    elif fault == "utc":
+        anchor["recorded_at_jst"] = "2021-02-09T21:00:00+00:00"
+    elif fault == "future":
+        anchor["recorded_at_jst"] = NOW.replace(hour=7).isoformat()
+    elif fault == "no_completion":
+        rows = [dict(row, viewed=None) for row in rows[-2:]]
+    if fault != "light":
+        write_rows(old, rows)
+    with pytest.raises(ValueError):
+        if seal is None:
+            run(home)
+        else:
+            run(home, "acquire", seal, connect=light.daily_connection)
+    light.bridge.auto.load_env.assert_not_called()
