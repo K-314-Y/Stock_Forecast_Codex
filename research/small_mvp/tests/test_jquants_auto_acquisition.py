@@ -33,6 +33,13 @@ class FailingClient(FakeClient):
 
 
 class AutoAcquisitionTests(unittest.TestCase):
+    def test_free_code_limit(self):
+        codes = [f"{1000+i}0" for i in range(16)]
+        today = datetime(2025, 1, 1).date()
+        assert auto.configuration(dict(self.config, codes=codes[:15]), today)[0] == codes[:15]
+        with self.assertRaises(auto.AcquisitionError):
+            auto.configuration(dict(self.config, codes=codes), today)
+
     def setUp(self):
         temporary = self.enterContext(tempfile.TemporaryDirectory())
         self.base = Path(temporary) / 'local_results'

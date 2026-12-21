@@ -22,9 +22,9 @@ def account(contract=CONTRACT, start=START):
     return light.create_fixture(contract, CODES, start, free_roots=["/tmp/excluded-free"])
 
 
-def script(days):
+def script(days, codes=CODES):
     pages = []
-    for code in CODES:
+    for code in codes:
         for i, day in enumerate(days):
             params = {"code": code, "from": days[0], "to": days[-1]}
             if i:
@@ -249,3 +249,37 @@ def test_split_raw_chain():
         assert updated["result"]["version"] == 2 and split in updated["rows"]
         with pytest.raises(light.dataset.DatasetValidationError, match="non_unit_adj_factor"):
             light.dataset.load(a.root/"dataset", codes=CODES, expected_sessions=DAYS+more)
+
+
+@pytest.mark.parametrize("count", [16, 100])
+def test_light_codes(count):
+    codes = [f"{1000+i}0" for i in range(count)]
+    assert light._codes(codes) == codes
+
+
+@pytest.mark.parametrize("codes", [[], ["12340", "12340"], ["12340", "12341"]])
+def test_invalid_light_codes(codes):
+    with pytest.raises((light.dataset.DatasetValidationError, ValueError)):
+        light._codes(codes)
+
+
+def test_sixteen_code_resume():
+    codes = [f"{1000+i}0" for i in range(16)]
+    with light.create_fixture(CONTRACT, codes, START, free_roots=["/tmp/excluded-free"]) as a:
+        pages = script(DAYS[:2], codes) + script(DAYS[2:], codes)
+        # The eighth ticker ends pagination before the last session.
+        for params, body in pages:
+            if params["code"] == codes[7] and params["from"] == DAYS[2] and "pagination_key" not in params:
+                del body["pagination_key"]
+                break
+        with pytest.raises(light.collector.CollectionError, match="MISSING_SESSIONS"):
+            run(a, pages)
+        saved, = (a.root/"dataset").iterdir()
+        assert saved.name.endswith(DAYS[1])
+        client = light.FakeClient(script(DAYS[2:], codes))
+        out = light.rehearse(a, **args(a, client))
+        assert len(client.calls) == 32 and not client.pages
+        assert all(y-x == timedelta(seconds=15) for x, y in zip(client.calls, client.calls[1:]))
+        assert len(out["rows"]) == len(codes)*len(DAYS)
+        assert out["available_at"] is None and not out["training_eligible"]
+        assert all(not row["forward_eligible"] for row in out["rows"])

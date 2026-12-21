@@ -374,3 +374,35 @@ def test_five_year_adjusted_resume(setup):
     assert run(home, "acquire", done["seal"], connect=lambda _: client)["status"] == "NO_OP"
     assert run(home, "learn", done["seal"])["status"] == "NOOP"
     assert files(old) == before
+
+
+@pytest.mark.parametrize("count", [16, 100])
+def test_large_light_loop(setup, count):
+    home, old, cfg = setup
+    before = files(old)
+    cfg["codes"] = [f"{1000+i}0" for i in range(count)]
+    save(home, cfg)
+    seal = init(home)
+    calls = []
+    client = fake_client(cfg, calls)
+    run(home, "acquire", seal, connect=lambda _: client)
+    assert len(calls) == count + 1
+    assert [p["code"] for p in calls if "code" in p] == cfg["codes"]
+    stop = NOW.date() - light.policy.DAY
+    sessions = [r["Date"] for r in cfg["calendar"]["days"]
+                if r["HolDiv"] == "1" and r["Date"] <= str(stop)]
+    scope = dict(codes=cfg["codes"], contract_sessions=sessions)
+    codes, dates, bars, meta = loop.snapshot(home/"dataset", scope, {}, through=stop, light=True)
+    assert codes == cfg["codes"] and dates == sessions
+    assert len(bars) == count * len(sessions)
+    assert all((d, c) in bars for d in sessions for c in codes)
+    done = run(home, "learn", seal)
+    assert done["status"] == "COMPLETED"
+    row = record(home/"journal", 2)
+    assert row["history"] == meta["history"] and row["sha"] == meta["sha"]
+    assert not row["notice"]["is_pit"]
+    assert row["notice"]["restrictions"] == loop.NOTICE["restrictions"]
+    assert run(home, "acquire", done["seal"], connect=lambda _: client)["status"] == "NO_OP"
+    assert len(calls) == count + 1
+    assert run(home, "learn", done["seal"])["status"] == "NOOP"
+    assert files(old) == before
